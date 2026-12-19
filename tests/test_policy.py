@@ -415,6 +415,36 @@ class TestPolicyEngine(unittest.TestCase):
         a_remote = pol.evaluate(100.5, _make_host(100.5), st, auth_enabled=True, is_loopback=False)
         self.assertEqual(a_remote.reason, "non_loopback")
 
+    def test_p3_connect_refused_uses_backoff_while_ambiguous_errors_lock(self) -> None:
+        cfg = GovernorConfig(min_grow_interval_s=1.0, backoff_base_s=15.0, backoff_max_s=120.0)
+        st = _make_status(in_flight=1, engine_id="701.1")
+
+        # G-03: connect_refused (pre-connection) -> exponential backoff only, NO unknown_lock
+        pol = PolicyEngine(cfg)
+        act = pol.evaluate(100.0, _make_host(100.0), st, auth_enabled=True, is_loopback=True)
+        self.assertEqual(act.kind, "ram_mid_grow")
+        summary = pol.on_action_result(100.0, act, _resp(0, None, error="connect_refused"))
+        self.assertIsNone(pol.unknown_lock)
+        self.assertEqual(summary["backoff_s"], 15.0)
+        held = pol.evaluate(105.0, _make_host(105.0), st, auth_enabled=True, is_loopback=True)
+        self.assertEqual(held.reason, "mid_grow_backoff")
+
+        # After backoff expires, can retry immediately without status confirmation
+        act_retry = pol.evaluate(116.0, _make_host(116.0), st, auth_enabled=True, is_loopback=True)
+        self.assertEqual(act_retry.kind, "ram_mid_grow")
+
+        # Post-send reset (connection_error), timeout, and 503 unknown MUST enter unknown_lock
+        for err_resp in (
+            _resp(0, None, error="timeout"),
+            _resp(0, None, error="connection_error:peer reset"),
+            _resp(503, {"status": "unknown", "reason": "no_reply"}),
+        ):
+            pol_lock = PolicyEngine(cfg)
+            a = pol_lock.evaluate(100.0, _make_host(100.0), st, auth_enabled=True, is_loopback=True)
+            res = pol_lock.on_action_result(100.0, a, err_resp)
+            self.assertIsNotNone(pol_lock.unknown_lock, f"expected unknown_lock for {err_resp}")
+            self.assertTrue(res.get("unknown_locked"))
+
 
 if __name__ == "__main__":
     unittest.main()

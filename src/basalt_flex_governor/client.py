@@ -1,8 +1,10 @@
 """Standard-library urllib HTTP client for basalt-flex control endpoints."""
 from __future__ import annotations
 
+import errno
 import json
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -12,6 +14,19 @@ from typing import Any, Callable
 
 _MAX_RESPONSE_BYTES = 1 << 20  # 1 MiB safety cap for control/status JSON payloads
 _STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_WINERROR_CONNREFUSED = 10061
+
+
+def _is_connect_refused(exc: BaseException) -> bool:
+    """Return True when an exception indicates pre-connection refusal (never reached server)."""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "winerror", None) == _WINERROR_CONNREFUSED:
+            return True
+        if getattr(exc, "errno", None) == errno.ECONNREFUSED:
+            return True
+    return False
 
 
 def is_loopback_url(url: str) -> bool:
@@ -56,13 +71,37 @@ class BasaltClient:
         clock: Callable[[], float] = time.monotonic,
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self._url_lock = threading.Lock()
+        self._base_url = base_url.rstrip("/")
+        self._url_adopted = False
         self.api_key = api_key if api_key else None
         self.timeout_s = timeout_s
         self.grow_timeout_s = grow_timeout_s
         self._clock = clock
         # Bypass system/environment HTTP proxies so local loopback calls stay local.
         self._opener = opener if opener is not None else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @property
+    def base_url(self) -> str:
+        with self._url_lock:
+            return self._base_url
+
+    @base_url.setter
+    def base_url(self, value: str) -> None:
+        with self._url_lock:
+            self._base_url = value.rstrip("/")
+
+    def adopt_base_url_once(self, new_url: str) -> bool:
+        """Thread-safely adopt a discovered loopback base URL at most once."""
+        cleaned = new_url.rstrip("/")
+        if not is_loopback_url(cleaned):
+            return False
+        with self._url_lock:
+            if self._url_adopted:
+                return False
+            self._base_url = cleaned
+            self._url_adopted = True
+            return True
 
     @property
     def is_loopback(self) -> bool:
@@ -122,9 +161,13 @@ class BasaltClient:
             reason = exc.reason
             if isinstance(reason, (TimeoutError, socket.timeout)):
                 return HttpResponse(0, None, "", "timeout", started_at, elapsed_ms)
+            if isinstance(reason, BaseException) and _is_connect_refused(reason):
+                return HttpResponse(0, None, "", "connect_refused", started_at, elapsed_ms)
             return HttpResponse(0, None, "", f"connection_error:{reason}", started_at, elapsed_ms)
         except OSError as exc:
             elapsed_ms = (self._clock() - started_at) * 1000.0
+            if _is_connect_refused(exc):
+                return HttpResponse(0, None, "", "connect_refused", started_at, elapsed_ms)
             return HttpResponse(0, None, "", f"connection_error:{exc}", started_at, elapsed_ms)
 
         elapsed_ms = (self._clock() - started_at) * 1000.0

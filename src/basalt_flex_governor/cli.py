@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, Sequence, TextIO
 
 from basalt_flex_governor import __version__
-from basalt_flex_governor.client import BasaltClient
-from basalt_flex_governor.config import GovernorConfig, load_config
+from basalt_flex_governor.client import BasaltClient, is_loopback_url
+from basalt_flex_governor.config import GovernorConfig, load_config_with_keys
 from basalt_flex_governor.doctor import run_doctor
 from basalt_flex_governor.loop import GovernorLoop, JsonlLogger
 from basalt_flex_governor.policy import PolicyEngine
@@ -20,13 +20,30 @@ from basalt_flex_governor.process_win import ManagedProcess, PidWatcher
 from basalt_flex_governor.sensors import HostSensorProbe
 
 _DEFAULT_URL = "http://127.0.0.1:8080"
-_LOOPBACK_LISTEN_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}")
+_READY_URL_RE = re.compile(r"\[server\]\s+ready\s+(https?://[^\s/]+)(?:/|\s|$)")
 
 
 def detect_loopback_url_from_line(line: str) -> str | None:
-    """Detect an explicit loopback HTTP URL printed by a child server at startup."""
-    match = _LOOPBACK_LISTEN_RE.search(line)
-    return match.group(0).rstrip("/") if match else None
+    """Detect a loopback base URL strictly from basalt-flex `[server] ready  http://...` lines."""
+    match = _READY_URL_RE.search(line)
+    if not match:
+        return None
+    candidate = match.group(1).rstrip("/")
+    return candidate if is_loopback_url(candidate) else None
+
+
+def resolve_child_vram_reserve(cmd: Sequence[str]) -> int | None:
+    """Extract and validate `--vram-reserve-mib` from child command arguments, if present."""
+    raw = extract_child_flag(cmd, "--vram-reserve-mib")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"child --vram-reserve-mib: expected non-negative integer, got {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"child --vram-reserve-mib: expected non-negative integer, got {value}")
+    return value
 
 
 def mask_secret(secret: str) -> str:
@@ -78,27 +95,39 @@ def resolve_url_from_child_cmd(cmd: Sequence[str], explicit_url: str | None = No
 
 
 def write_restricted_key_file(path: str | Path, key: str) -> Path:
-    """Write an auto-generated API key file restricted to the current user where supported."""
+    """Create a user-restricted key file fail-closed: lock ACL before writing the secret."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(key + "\n", encoding="utf-8", newline="\n")
-    if sys.platform == "win32":
-        username = os.environ.get("USERNAME")
-        if username:
-            try:
-                subprocess.run(
-                    ["icacls", str(target), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError:
-                pass
-    else:
-        try:
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+
+    try:
+        if sys.platform == "win32":
+            username = (os.environ.get("USERNAME") or "").strip()
+            if not username:
+                raise OSError("cannot restrict key file ACL: USERNAME environment variable is not set")
+            domain = (os.environ.get("USERDOMAIN") or "").strip()
+            account = f"{domain}\\{username}" if domain else username
+            res = subprocess.run(
+                ["icacls", str(target), "/inheritance:r", "/grant:r", f"{account}:(R,W)"],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                raise OSError(f"icacls failed (exit {res.returncode}) while locking key file: {detail}")
+        else:
             os.chmod(target, 0o600)
+
+        target.write_text(key + "\n", encoding="utf-8", newline="\n")
+    except Exception:
+        try:
+            target.unlink(missing_ok=True)
         except OSError:
             pass
+        raise
     return target
 
 
@@ -220,9 +249,26 @@ def _split_child_argv(argv: Sequence[str]) -> tuple[list[str], list[str]]:
     return argv_list, []
 
 
-def _load_effective_config(args: argparse.Namespace) -> GovernorConfig:
-    cfg = load_config(args.config) if getattr(args, "config", None) else GovernorConfig()
+def _load_effective_config(
+    args: argparse.Namespace,
+    *,
+    child_cmd: Sequence[str] | None = None,
+) -> GovernorConfig:
+    if getattr(args, "config", None):
+        cfg, explicit_keys = load_config_with_keys(args.config)
+    else:
+        cfg, explicit_keys = GovernorConfig(), frozenset()
+
     overrides: dict[str, Any] = {}
+    if (
+        getattr(args, "command", None) == "run"
+        and "base_vram_reserve_mib" not in explicit_keys
+        and child_cmd
+    ):
+        child_vram = resolve_child_vram_reserve(child_cmd)
+        if child_vram is not None:
+            overrides["base_vram_reserve_mib"] = child_vram
+
     for key in ("dry_run", "interval_s", "max_ram_budget_mib", "enable_vram_guard", "wide_width_mib"):
         val = getattr(args, key, None)
         if val is not None:
@@ -252,7 +298,7 @@ def main(
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
-        config = _load_effective_config(args)
+        config = _load_effective_config(args, child_cmd=child_cmd)
     except ValueError as exc:
         err.write(f"[governor] configuration error: {exc}\n")
         err.flush()
@@ -285,6 +331,10 @@ def main(
             err.write(f"[governor] authentication configuration error: {exc}\n")
             err.flush()
             return 2
+        except OSError as exc:
+            err.write(f"[governor] failed to write restricted API key file: {exc}\n")
+            err.flush()
+            return 1
 
         for line in notes:
             err.write(line + "\n")
@@ -302,8 +352,8 @@ def main(
             if args.url is not None:
                 return
             detected = detect_loopback_url_from_line(line)
-            if detected and detected != client.base_url:
-                client.base_url = detected
+            if detected:
+                client.adopt_base_url_once(detected)
 
         try:
             child = ManagedProcess(final_cmd, on_stdout_line=_maybe_adopt_url, on_stderr_line=_maybe_adopt_url)

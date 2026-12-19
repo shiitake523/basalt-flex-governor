@@ -20,6 +20,9 @@ from basalt_flex_governor.process_win import (
     ManagedProcess,
     PidWatcher,
     format_exit_86_diagnostic,
+    inspect_engine_log_for_fault,
+    parse_engine_exited_86,
+    parse_engine_log_path,
     parse_ram_grow_fault,
 )
 from basalt_flex_governor.sensors import HostSample, HostSensorProbe
@@ -192,6 +195,33 @@ class TestProcessWin(unittest.TestCase):
             self.assertEqual(fault_events[0]["fault_stage"], "dma_sync")
             self.assertEqual(fault_events[0]["fault_code"], 42)
             self.assertFalse(fault_events[0]["auto_restart"])
+
+    def test_engine_log_inspection_respects_start_offset_and_parsers(self) -> None:
+        self.assertEqual(parse_engine_log_path("[server] engine log: ./logs/engine.log\n"), "./logs/engine.log")
+        self.assertIsNone(parse_engine_log_path("[server] ready http://127.0.0.1:8080/v1"))
+        self.assertTrue(parse_engine_exited_86("[server] warning: the engine exited (code 86), restarting"))
+        self.assertFalse(parse_engine_exited_86("[server] warning: the engine exited (code 1)"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "engine.log"
+            old_line = "12-18 10:00:00 RAM_GROW_FAULT stage=stale_old code=1\n"
+            log_file.write_text(old_line, encoding="utf-8")
+            start_offset = log_file.stat().st_size
+
+            # Pre-existing fault before start_offset must be ignored
+            self.assertIsNone(inspect_engine_log_for_fault(log_file, start_offset=start_offset))
+
+            # Append new fault after start_offset -> must be detected
+            with log_file.open("a", encoding="utf-8") as fp:
+                fp.write("12-19 10:05:00 RAM_GROW_FAULT stage=publish code=5\n")
+            found = inspect_engine_log_for_fault(log_file, start_offset=start_offset)
+            self.assertIsNotNone(found)
+            assert found is not None
+            self.assertEqual(found.stage, "publish")
+            self.assertEqual(found.code, 5)
+
+            # Missing file returns None safely
+            self.assertIsNone(inspect_engine_log_for_fault(Path(tmp) / "nonexistent.log", start_offset=0))
 
 
 if __name__ == "__main__":

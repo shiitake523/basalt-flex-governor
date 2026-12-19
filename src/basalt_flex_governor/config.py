@@ -266,8 +266,8 @@ class GovernorConfig:
         return asdict(self)
 
 
-def load_config(path: str | Path) -> GovernorConfig:
-    """Load and strictly validate a JSON config file."""
+def load_config_with_keys(path: str | Path) -> tuple[GovernorConfig, frozenset[str]]:
+    """Load and strictly validate a JSON config file, returning (config, explicit_keys)."""
     cfg_path = Path(path)
     try:
         text = cfg_path.read_text(encoding="utf-8")
@@ -277,4 +277,11 @@ def load_config(path: str | Path) -> GovernorConfig:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON in config file {cfg_path}: {exc}") from exc
-    return GovernorConfig.from_dict(data)
+    cfg = GovernorConfig.from_dict(data)
+    return cfg, frozenset(data.keys())
+
+
+def load_config(path: str | Path) -> GovernorConfig:
+    """Load and strictly validate a JSON config file."""
+    cfg, _ = load_config_with_keys(path)
+    return cfg

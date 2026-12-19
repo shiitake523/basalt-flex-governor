@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from basalt_flex_governor.sensors import HostSample
 
 EXIT_CODE_RAM_GROW_FAULT = 86
 RAM_GROW_FAULT_RE = re.compile(r"RAM_GROW_FAULT\s+stage=([^\s]+)\s+code=(-?\d+)")
+ENGINE_LOG_LINE_RE = re.compile(r"\[server\]\s+engine log:\s+(.+?)\s*$")
+ENGINE_EXITED_86_RE = re.compile(r"the engine exited \(code 86\)")
 
 # Win32 constants
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -36,11 +40,55 @@ class RamGrowFaultInfo:
 
 
 def parse_ram_grow_fault(line: str) -> RamGrowFaultInfo | None:
-    """Parse a stderr line for `RAM_GROW_FAULT stage=... code=...`."""
+    """Parse a log/stderr line for `RAM_GROW_FAULT stage=... code=...`."""
     match = RAM_GROW_FAULT_RE.search(line)
     if not match:
         return None
     return RamGrowFaultInfo(stage=match.group(1), code=int(match.group(2)), line=line.strip())
+
+
+def parse_engine_log_path(line: str) -> str | None:
+    """Parse `[server] engine log: <PATH>` emitted by basalt-flex server."""
+    match = ENGINE_LOG_LINE_RE.search(line)
+    if not match:
+        return None
+    path = match.group(1).strip()
+    return path if path else None
+
+
+def parse_engine_exited_86(line: str) -> bool:
+    """Return True when basalt-flex server reports `the engine exited (code 86)`."""
+    return ENGINE_EXITED_86_RE.search(line) is not None
+
+
+def inspect_engine_log_for_fault(
+    path: str | Path,
+    start_offset: int = 0,
+    max_bytes: int = 8192,
+) -> RamGrowFaultInfo | None:
+    """Inspect up to `max_bytes` at the tail of `path` after `start_offset` for `RAM_GROW_FAULT`."""
+    if not path or max_bytes <= 0:
+        return None
+    try:
+        with open(path, "rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            size = fp.tell()
+            eff_start = max(0, int(start_offset))
+            if size <= eff_start:
+                return None
+            read_pos = max(eff_start, size - int(max_bytes))
+            fp.seek(read_pos, os.SEEK_SET)
+            raw = fp.read(size - read_pos)
+    except OSError:
+        return None
+
+    text = raw.decode("utf-8", errors="replace")
+    found: RamGrowFaultInfo | None = None
+    for line in text.splitlines():
+        parsed = parse_ram_grow_fault(line)
+        if parsed is not None:
+            found = parsed
+    return found
 
 
 def build_exit_86_event(
@@ -257,6 +305,9 @@ class ManagedProcess:
         self._forward_output = forward_output
         self._lock = threading.Lock()
         self._fault_info: RamGrowFaultInfo | None = None
+        self._engine_exited_86: bool = False
+        self._engine_log_path: str | None = None
+        self._engine_log_start: int = 0
         self._job: WindowsJobObject | None = None
         self._threads: list[threading.Thread] = []
 
@@ -286,18 +337,38 @@ class ManagedProcess:
 
         self._start_readers()
 
+    def _record_line_signals(self, line: str) -> None:
+        parsed_fault = parse_ram_grow_fault(line)
+        exited_86 = parse_engine_exited_86(line)
+        log_path = parse_engine_log_path(line)
+
+        if parsed_fault is not None or exited_86:
+            with self._lock:
+                if parsed_fault is not None:
+                    self._fault_info = parsed_fault
+                if exited_86:
+                    self._engine_exited_86 = True
+
+        if log_path is not None:
+            with self._lock:
+                already_same = self._engine_log_path == log_path
+            if not already_same:
+                try:
+                    start_offset = os.path.getsize(log_path)
+                except OSError:
+                    start_offset = 0
+                with self._lock:
+                    if self._engine_log_path != log_path:
+                        self._engine_log_path = log_path
+                        self._engine_log_start = start_offset
+
     def _start_readers(self) -> None:
         def _pump(stream: Any, is_stderr: bool) -> None:
             if stream is None:
                 return
             try:
                 for line in stream:
-                    if is_stderr:
-                        parsed = parse_ram_grow_fault(line)
-                        if parsed is not None:
-                            with self._lock:
-                                if self._fault_info is None:
-                                    self._fault_info = parsed
+                    self._record_line_signals(line)
                     if self._forward_output:
                         target = sys.stderr if is_stderr else sys.stdout
                         try:
@@ -333,6 +404,38 @@ class ManagedProcess:
     def fault_info(self) -> RamGrowFaultInfo | None:
         with self._lock:
             return self._fault_info
+
+    @property
+    def engine_exited_86(self) -> bool:
+        with self._lock:
+            return self._engine_exited_86
+
+    @property
+    def engine_log_info(self) -> tuple[str | None, int]:
+        with self._lock:
+            return self._engine_log_path, self._engine_log_start
+
+    def check_engine_log_fault(self) -> RamGrowFaultInfo | None:
+        """Check the tracked engine.log after its captured start offset for RAM_GROW_FAULT."""
+        path, start_offset = self.engine_log_info
+        if not path:
+            return None
+        found = inspect_engine_log_for_fault(path, start_offset=start_offset)
+        if found is not None:
+            with self._lock:
+                self._fault_info = found
+        return found
+
+    def detect_output_fault(self) -> tuple[bool, RamGrowFaultInfo | None]:
+        """Return (detected, fault_info) if child output reported RAM_GROW_FAULT or code 86."""
+        with self._lock:
+            fault = self._fault_info
+            exited_86 = self._engine_exited_86
+        if not (fault is not None or exited_86):
+            return False, None
+        if fault is None:
+            fault = self.check_engine_log_fault()
+        return True, fault
 
     def poll(self) -> int | None:
         return self.proc.poll()

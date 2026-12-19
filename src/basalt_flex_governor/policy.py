@@ -622,7 +622,17 @@ class PolicyEngine:
                     self.wide_applied_streak = 0
                 return summary
 
-            # 503 unknown or transport timeout: lock further growth until /v1/status confirms completion
+            # Pre-connection refusal means the request never reached the server: exponential backoff only.
+            if response.status_code == 0 and response.error == "connect_refused":
+                self.wide_applied_streak = 0
+                self.last_mid_grow_refused_at = now
+                delay = min(self.config.backoff_max_s, self.config.backoff_base_s * (2 ** self.mid_grow_backoff_level))
+                self.mid_grow_backoff_level += 1
+                self.mid_grow_backoff_until = now + delay
+                summary["backoff_s"] = delay
+                return summary
+
+            # 503 unknown, timeout, or post-send transport ambiguity: lock until /v1/status confirms completion.
             if response.status_code == 503 or status_str == "unknown" or response.error == "timeout" or response.status_code == 0:
                 self.unknown_lock = {
                     **action.payload,

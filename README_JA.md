@@ -83,7 +83,7 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 単一制御ループ（既定 `interval_s = 0.5` 秒）で上から厳格に評価し、1 ティックにつき最大 1 アクションのみ実行します：
 
 - **P0 — 緊急 RAM / Commit 縮小**：空き RAM（既定 `< 3072 MiB`）または空き Commit（既定 `< 4096 MiB`）の連続圧迫で発火。推論中なら `mid_decode: true`、アイドルなら `if_idle: true` で縮小し、`60 s` 間すべての拡張を抑止します。OS トリム沈静中でも止めません。
-- **P1 — VRAM 圧迫退避・復帰（オプトイン：`--enable-vram-guard`）**：空き VRAM の連続低下で `reserve_mib` を段階加算し、十分な余裕が持続したら `base_vram_reserve_mib` へ段階復帰します。VRAM 復帰待ち中は RAM 拡張を抑止します。
+- **P1 — VRAM 圧迫退避・復帰（オプトイン：`--enable-vram-guard`）**：空き VRAM の連続低下で `reserve_mib` を段階加算し、十分な余裕が持続したら `base_vram_reserve_mib` へ段階復帰します（`run` モードでは `--config` に `base_vram_reserve_mib` が未指定の場合、子コマンドの `--vram-reserve-mib` を自動採用します）。VRAM 復帰待ち中は RAM 拡張を抑止します。
 - **P2 — アイドル時 RAM 拡張**：`in_flight == 0` かつ RAM / Commit / DXGI の各安全床を満たす場合に `if_idle: true` で段階拡張します。
 - **P3 — 推論中 RAM 拡張（`POST /v1/ram/grow`）**：ループバック（`127.0.0.1`, `::1`, `localhost`）、Bearer 認証、単一推論中（`in_flight == 1`）、鮮度内センサー（`<= 100 ms`）、エンジン 4 軸安全床＋監督マージン（`+512 MiB`）、60 秒ローリング I/O 予算（`<= 256 MiB`）、`409` 指数バックオフ、`503 unknown` / タイムアウト時の回復ロックをすべて満たす場合のみ実行します。
   - DFlash2（`mid_decode_grow_spec: true`）：承認幅の積集合により **`64 MiB` 固定**。

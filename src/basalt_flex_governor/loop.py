@@ -17,6 +17,7 @@ from basalt_flex_governor.process_win import (
     EXIT_CODE_RAM_GROW_FAULT,
     ManagedProcess,
     PidWatcher,
+    RamGrowFaultInfo,
     build_exit_86_event,
     format_exit_86_diagnostic,
 )
@@ -104,6 +105,8 @@ class GovernorLoop:
 
         self.last_host_sample: HostSample | None = None
         self._engine_ready_emitted = False
+        self._loop_started_at: float | None = None
+        self._child_handled = False
         self._last_hold_reason: str | None = None
         self._last_hold_at: float = -1e9
 
@@ -116,28 +119,71 @@ class GovernorLoop:
             self._last_hold_at = now
             self.logger.emit("decision_hold", reason=reason, details=details or {})
 
+    def _trigger_fault_86(
+        self,
+        *,
+        exit_code: int | None,
+        fault: RamGrowFaultInfo | None,
+        trigger: str,
+    ) -> int:
+        if fault is None and self.child_process is not None:
+            fault = self.child_process.check_engine_log_fault()
+        payload = build_exit_86_event(
+            exit_code=exit_code,
+            fault_info=fault,
+            last_grow_ticket=self.policy.last_grow_ticket,
+            last_host_sample=self.last_host_sample,
+        )
+        self.logger.emit("ram_grow_fault_86", trigger=trigger, **payload)
+        msg = format_exit_86_diagnostic(
+            exit_code=exit_code,
+            fault_info=fault,
+            last_grow_ticket=self.policy.last_grow_ticket,
+            last_host_sample=self.last_host_sample,
+        )
+        self._stderr.write(msg + "\n")
+        self._stderr.flush()
+        if self.child_process is not None:
+            self.child_process.terminate_tree()
+            self._child_handled = True
+        return EXIT_CODE_RAM_GROW_FAULT
+
+    def _check_startup_timeout(self, now: float) -> int | None:
+        if self.mode != "run" or self._engine_ready_emitted:
+            return None
+        if self._loop_started_at is None:
+            self._loop_started_at = now
+            return None
+        elapsed = now - self._loop_started_at
+        if elapsed < self.config.startup_timeout_s:
+            return None
+        self.logger.emit(
+            "startup_timeout",
+            mode=self.mode,
+            elapsed_s=round(elapsed, 3),
+            startup_timeout_s=self.config.startup_timeout_s,
+            url=self.client.base_url,
+        )
+        self._stderr.write(
+            f"[governor] error: engine did not become ready within {self.config.startup_timeout_s}s "
+            f"(url={self.client.base_url}); terminating child tree.\n"
+        )
+        self._stderr.flush()
+        if self.child_process is not None:
+            self.child_process.terminate_tree()
+            self._child_handled = True
+        return 1
+
     def _handle_child_exit(self, rc: int) -> int:
         assert self.child_process is not None
-        # Give reader threads a brief moment to capture trailing RAM_GROW_FAULT stderr lines.
+        # Give reader threads a brief moment to capture trailing RAM_GROW_FAULT / engine log lines.
         self.child_process.close()
-        fault = self.child_process.fault_info
-        if rc == EXIT_CODE_RAM_GROW_FAULT or fault is not None:
-            payload = build_exit_86_event(
-                exit_code=rc,
-                fault_info=fault,
-                last_grow_ticket=self.policy.last_grow_ticket,
-                last_host_sample=self.last_host_sample,
-            )
-            self.logger.emit("ram_grow_fault_86", **payload)
-            msg = format_exit_86_diagnostic(
-                exit_code=rc,
-                fault_info=fault,
-                last_grow_ticket=self.policy.last_grow_ticket,
-                last_host_sample=self.last_host_sample,
-            )
-            self._stderr.write(msg + "\n")
-            self._stderr.flush()
-            return EXIT_CODE_RAM_GROW_FAULT if rc == EXIT_CODE_RAM_GROW_FAULT else (rc if rc != 0 else EXIT_CODE_RAM_GROW_FAULT)
+        self._child_handled = True
+        detected_out, fault = self.child_process.detect_output_fault()
+        if fault is None:
+            fault = self.child_process.check_engine_log_fault()
+        if rc == EXIT_CODE_RAM_GROW_FAULT or detected_out or fault is not None:
+            return self._trigger_fault_86(exit_code=rc, fault=fault, trigger="child_process_exit")
 
         self.logger.emit("engine_exit", mode=self.mode, pid=self.child_process.pid, exit_code=rc)
         return rc
@@ -147,6 +193,13 @@ class GovernorLoop:
             rc = self.child_process.poll()
             if rc is not None:
                 return self._handle_child_exit(rc)
+            detected_out, fault = self.child_process.detect_output_fault()
+            if detected_out:
+                return self._trigger_fault_86(
+                    exit_code=EXIT_CODE_RAM_GROW_FAULT,
+                    fault=fault,
+                    trigger="child_output",
+                )
         if self.pid_watcher is not None and not self.pid_watcher.is_alive():
             rc = self.pid_watcher.exit_code()
             self.logger.emit("engine_exit", mode=self.mode, pid=self.pid_watcher.pid, exit_code=rc)
@@ -189,16 +242,30 @@ class GovernorLoop:
             return exit_rc
 
         now = self._clock()
+        if self._loop_started_at is None:
+            self._loop_started_at = now
+
         status_resp = self.client.get_status()
         if not status_resp.ok or status_resp.data is None:
             reason = f"status_unavailable:http_{status_resp.status_code}:{status_resp.error or 'error'}"
             self._emit_hold(now, reason)
-            return None
+            return self._check_startup_timeout(self._clock())
 
         status = status_resp.data
+        ram = status.get("ram") if isinstance(status.get("ram"), dict) else {}
+
+        # G-01: two-stage server detection (ram.last_grow.reason == "child_exit")
+        last_grow = ram.get("last_grow")
+        if isinstance(last_grow, dict) and last_grow.get("reason") == "child_exit":
+            fault = self.child_process.check_engine_log_fault() if self.child_process is not None else None
+            return self._trigger_fault_86(
+                exit_code=EXIT_CODE_RAM_GROW_FAULT,
+                fault=fault,
+                trigger="status_last_grow_child_exit",
+            )
+
         if not self._engine_ready_emitted and status.get("loaded") and not status.get("loading"):
             self._engine_ready_emitted = True
-            ram = status.get("ram") if isinstance(status.get("ram"), dict) else {}
             self.logger.emit(
                 "engine_ready",
                 model=status.get("model"),
@@ -209,6 +276,19 @@ class GovernorLoop:
                 mid_decode_grow_spec=ram.get("mid_decode_grow_spec"),
                 grow_widths_mib=ram.get("grow_widths_mib"),
             )
+        elif self._engine_ready_emitted and status.get("loaded") is False:
+            # Only trigger fault exit if engine.log has a RAM_GROW_FAULT after start_offset.
+            fault = self.child_process.check_engine_log_fault() if self.child_process is not None else None
+            if fault is not None:
+                return self._trigger_fault_86(
+                    exit_code=EXIT_CODE_RAM_GROW_FAULT,
+                    fault=fault,
+                    trigger="loaded_false_engine_log",
+                )
+
+        timeout_rc = self._check_startup_timeout(self._clock())
+        if timeout_rc is not None:
+            return timeout_rc
 
         host = self.probe.sample(status=status, status_started_at=status_resp.started_at)
         self.last_host_sample = host
@@ -253,6 +333,17 @@ class GovernorLoop:
             elapsed_ms=round(resp.elapsed_ms, 2),
             host=host.to_summary(),
         )
+        if (
+            action.kind == "ram_mid_grow"
+            and isinstance(resp.data, dict)
+            and resp.data.get("reason") == "child_exit"
+        ):
+            fault = self.child_process.check_engine_log_fault() if self.child_process is not None else None
+            return self._trigger_fault_86(
+                exit_code=EXIT_CODE_RAM_GROW_FAULT,
+                fault=fault,
+                trigger="grow_response_child_exit",
+            )
         return None
 
     def _sleep_interruptible(self, duration_s: float) -> None:
@@ -267,6 +358,7 @@ class GovernorLoop:
 
     def run(self, *, max_ticks: int | None = None, install_signals: bool = True) -> int:
         """Run the control loop until child/target exits, stop_event is set, or max_ticks reached."""
+        self._loop_started_at = self._clock()
         self.logger.emit(
             "governor_start",
             mode=self.mode,
@@ -316,7 +408,7 @@ class GovernorLoop:
                 except (OSError, ValueError):
                     pass
 
-            if self.child_process is not None and self.child_process.poll() is None:
+            if self.child_process is not None and not self._child_handled and self.child_process.poll() is None:
                 self.child_process.terminate_tree()
                 self.logger.emit(
                     "engine_exit",

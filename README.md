@@ -83,7 +83,7 @@ In `basalt-flex`, enabling `--api-key` unlocks `POST /v1/ram/grow` while requiri
 Evaluated strictly top-to-bottom on a single control loop (`interval_s = 0.5` default), at most one action per tick:
 
 - **P0 — Emergency RAM / Commit Shrink**: triggers after consecutive low-memory ticks (`ram_free < 3072 MiB` or `commit_free < 4096 MiB`), issuing `mid_decode: true` shrink during inference or `if_idle: true` when idle, followed by a `60 s` grow cooldown. Never blocked by OS working-set trim settling.
-- **P1 — VRAM Pressure Guard (opt-in, `--enable-vram-guard`)**: steps `reserve_mib` up under sustained low VRAM and gradually returns to `base_vram_reserve_mib` after sustained headroom. Holds RAM growth while VRAM regrow is pending.
+- **P1 — VRAM Pressure Guard (opt-in, `--enable-vram-guard`)**: steps `reserve_mib` up under sustained low VRAM and gradually returns to `base_vram_reserve_mib` after sustained headroom (in `run` mode, `--vram-reserve-mib` from the child command is automatically adopted as `base_vram_reserve_mib` unless explicitly set in `--config`). Holds RAM growth while VRAM regrow is pending.
 - **P2 — Idle RAM Grow**: expands `resident_budget_mib` (`if_idle: true`) when `in_flight == 0` and RAM, Commit, and DXGI margins all clear their floors.
 - **P3 — Mid-Decode RAM Grow (`POST /v1/ram/grow`)**: requires loopback (`127.0.0.1`, `::1`, `localhost`), Bearer auth, single in-flight request, fresh sensors (`<= 100 ms`), 4-axis safety floor + governor extra margin (`+512 MiB`), rolling I/O budget (`<= 256 MiB / 60 s`), exponential backoff on `409`, and strict recovery lock on `503 unknown` / timeouts.
   - DFlash2 (`mid_decode_grow_spec: true`): width intersection is strictly `64 MiB` only.

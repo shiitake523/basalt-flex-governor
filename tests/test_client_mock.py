@@ -188,6 +188,39 @@ class TestBasaltClient(unittest.TestCase):
         resp_arr = client.get_status()
         self.assertEqual(resp_arr.error, "non_object_json")
 
+    def test_connect_refused_distinguished_from_post_send_errors(self) -> None:
+        # Mock opener raising URLError(ConnectionRefusedError) -> connect_refused
+        class _RefusedOpener:
+            def open(self, req, timeout=None):
+                import urllib.error
+
+                raise urllib.error.URLError(ConnectionRefusedError(10061, "connection refused"))
+
+        client = BasaltClient(self.mock.url, api_key="secret-test-key", opener=_RefusedOpener())  # type: ignore[arg-type]
+        resp = client.post_ram_grow(engine_id="1.1", request_epoch=1, slot_epoch=1, delta_mib=64)
+        self.assertEqual(resp.status_code, 0)
+        self.assertEqual(resp.error, "connect_refused")
+
+        # Post-send reset stays connection_error (ambiguous -> unknown_lock in policy)
+        class _ResetOpener:
+            def open(self, req, timeout=None):
+                raise ConnectionResetError("peer reset mid-response")
+
+        client2 = BasaltClient(self.mock.url, api_key="secret-test-key", opener=_ResetOpener())  # type: ignore[arg-type]
+        resp2 = client2.post_ram_grow(engine_id="1.1", request_epoch=1, slot_epoch=1, delta_mib=64)
+        self.assertEqual(resp2.status_code, 0)
+        self.assertTrue((resp2.error or "").startswith("connection_error:"))
+
+    def test_adopt_base_url_once_is_single_shot_and_loopback_only(self) -> None:
+        client = BasaltClient("http://127.0.0.1:8080")
+        self.assertFalse(client.adopt_base_url_once("http://192.168.1.5:18080"))
+        self.assertEqual(client.base_url, "http://127.0.0.1:8080")
+        self.assertTrue(client.adopt_base_url_once("http://127.0.0.1:18080/"))
+        self.assertEqual(client.base_url, "http://127.0.0.1:18080")
+        # Second adoption attempt must be ignored
+        self.assertFalse(client.adopt_base_url_once("http://127.0.0.1:9999"))
+        self.assertEqual(client.base_url, "http://127.0.0.1:18080")
+
 
 if __name__ == "__main__":
     unittest.main()
