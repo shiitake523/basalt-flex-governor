@@ -13,6 +13,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from basalt_flex_governor import __version__
+
 _MAX_RESPONSE_BYTES = 1 << 20  # 1 MiB safety cap for control/status JSON payloads
 _STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _WINERROR_CONNREFUSED = 10061
@@ -124,7 +126,7 @@ class BasaltClient:
     def _headers(self, *, has_body: bool) -> dict[str, str]:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "basalt-flex-governor/0.1.0",
+            "User-Agent": f"basalt-flex-governor/{__version__}",
         }
         if has_body:
             headers["Content-Type"] = "application/json"
@@ -158,6 +160,9 @@ class BasaltClient:
             with self._opener.open(req, timeout=eff_timeout) as resp:
                 code = int(getattr(resp, "status", resp.getcode()))
                 raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    elapsed_ms = (self._clock() - started_at) * 1000.0
+                    return HttpResponse(code, None, "", "response_too_large", started_at, elapsed_ms)
                 length = resp.headers.get("Content-Length")
                 if length is not None and int(length) != len(raw):
                     raise http.client.IncompleteRead(raw)
@@ -191,7 +196,7 @@ class BasaltClient:
 
         elapsed_ms = (self._clock() - started_at) * 1000.0
         if len(raw) > _MAX_RESPONSE_BYTES:
-            return HttpResponse(code, None, "", "oversize", started_at, elapsed_ms)
+            return HttpResponse(code, None, "", "response_too_large", started_at, elapsed_ms)
         try:
             raw_text = raw.decode("utf-8")
         except UnicodeDecodeError:

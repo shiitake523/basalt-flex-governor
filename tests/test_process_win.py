@@ -223,6 +223,71 @@ class TestProcessWin(unittest.TestCase):
             # Missing file returns None safely
             self.assertIsNone(inspect_engine_log_for_fault(Path(tmp) / "nonexistent.log", start_offset=0))
 
+    def test_g5_close_swallows_timeout_expired_and_preserves_exit_86(self) -> None:
+        from unittest.mock import patch
+
+        fault_script = (
+            "import sys; "
+            "sys.stderr.write('RAM_GROW_FAULT stage=close_test code=7\\n'); "
+            "sys.stderr.flush(); "
+            "sys.exit(86)"
+        )
+        managed = ManagedProcess([sys.executable, "-B", "-c", fault_script], forward_output=False)
+        managed.wait(timeout=5.0)
+        # Simulate proc.poll() returning None and proc.wait() raising TimeoutExpired during close()
+        with patch.object(managed.proc, "poll", return_value=None), \
+                patch.object(managed.proc, "wait", side_effect=subprocess.TimeoutExpired("child", 2.0)):
+            managed.close()  # Must not raise
+
+        # Also verify loop.run() preserves exit code 86 even when close() encounters TimeoutExpired
+        managed2 = ManagedProcess([sys.executable, "-B", "-c", fault_script], forward_output=False)
+        managed2.wait(timeout=5.0)
+        cfg = GovernorConfig(interval_s=0.05)
+        probe = HostSensorProbe(memory_reader=_DummyMem(), nvml_reader=_DummyNvml())
+        client = BasaltClient("http://127.0.0.1:1", timeout_s=0.2)
+        orig_wait = managed2.proc.wait
+        with patch.object(managed2.proc, "wait", side_effect=subprocess.TimeoutExpired("child", 2.0)):
+            with JsonlLogger(None) as logger:
+                loop = GovernorLoop(
+                    config=cfg,
+                    client=client,
+                    probe=probe,
+                    policy=PolicyEngine(cfg),
+                    logger=logger,
+                    mode="run",
+                    auth_enabled=True,
+                    child_process=managed2,
+                    stderr=io.StringIO(),
+                )
+                rc = loop.run(install_signals=False)
+        managed2.proc.wait = orig_wait
+        self.assertEqual(rc, EXIT_CODE_RAM_GROW_FAULT)
+
+    def test_g6_engine_log_cursor_detects_fault_preceding_16kib_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "engine.log"
+            log_file.write_text("initial line\n", encoding="utf-8")
+            child = ManagedProcess([sys.executable, "-B", "-c", "print('ok')"], forward_output=False)
+            self.addCleanup(child.close)
+            child.wait(timeout=5.0)
+            child._record_line_signals(f"[server] engine log: {log_file}")
+            start_off = child.engine_log_info[1]
+            self.assertGreater(start_off, 0)
+
+            # Append >16 KiB in a single tick: fault near the front, >16 KiB of normal log lines after it
+            noise = ("12-20 00:00:00 normal info log line padding 0123456789abcdef\n") * 300
+            self.assertGreater(len(noise.encode("utf-8")), 16384)
+            with log_file.open("a", encoding="utf-8") as fp:
+                fp.write("12-20 00:00:00 RAM_GROW_FAULT stage=cursor_check code=19\n")
+                fp.write(noise)
+
+            found = child.check_engine_log_fault()
+            self.assertIsNotNone(found)
+            assert found is not None
+            self.assertEqual(found.stage, "cursor_check")
+            self.assertEqual(found.code, 19)
+            self.assertGreater(child.engine_log_info[1], start_off + 16384)
+
 
 if __name__ == "__main__":
     unittest.main()

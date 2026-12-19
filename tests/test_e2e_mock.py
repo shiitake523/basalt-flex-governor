@@ -18,7 +18,9 @@ from unittest import mock as unittest_mock
 from basalt_flex_governor.cli import (
     _build_parser,
     _load_effective_config,
+    _same_loopback_origin,
     detect_loopback_url_from_line,
+    extract_child_flag,
     main as cli_main,
     resolve_run_auth,
     resolve_url_from_child_cmd,
@@ -394,7 +396,7 @@ class TestE2EMock(unittest.TestCase):
         self.assertIsNone(detect_loopback_url_from_line("random log mentioning http://127.0.0.1:9999"))
         self.assertIsNone(detect_loopback_url_from_line("[server] ready  http://192.0.2.5:18080/v1"))
 
-        # BASALT_API_KEY forwarded explicitly
+        # BASALT_API_KEY forwarded via temporary restricted --api-key-file (never plaintext in argv)
         cmd_env, key_env, notes_env = resolve_run_auth(
             child_cmd=["basalt.exe", "serve", "model.basalt"],
             cli_api_key=None,
@@ -402,10 +404,19 @@ class TestE2EMock(unittest.TestCase):
             write_key_file=None,
             env={"BASALT_API_KEY": "env-secret-value-12345"},
         )
-        self.assertEqual(key_env, "env-secret-value-12345")
-        self.assertIn("--api-key", cmd_env)
-        # Raw secret must never appear verbatim in console notes
-        self.assertFalse(any("env-secret-value-12345" in n for n in notes_env))
+        env_key_file = extract_child_flag(cmd_env, "--api-key-file")
+        try:
+            self.assertEqual(key_env, "env-secret-value-12345")
+            self.assertNotIn("--api-key", cmd_env)
+            self.assertFalse(any("env-secret-value-12345" in tok for tok in cmd_env))
+            self.assertIsNotNone(env_key_file)
+            assert env_key_file is not None
+            self.assertEqual(Path(env_key_file).read_text(encoding="utf-8").strip(), "env-secret-value-12345")
+            # Raw secret must never appear verbatim in console notes
+            self.assertFalse(any("env-secret-value-12345" in n for n in notes_env))
+        finally:
+            if env_key_file:
+                Path(env_key_file).unlink(missing_ok=True)
 
         # --auto-api-key + --write-key-file
         with tempfile.TemporaryDirectory() as tmp:
@@ -638,6 +649,138 @@ class TestE2EMock(unittest.TestCase):
                     args_partial,
                     child_cmd=["basalt.exe", "serve", "m.basalt", "--vram-reserve-mib", "8192"],
                 )
+
+    @unittest_mock.patch("basalt_flex_governor.sensors.NvmlReader", return_value=_NvmlAdapter(_MutableSensors()))
+    def test_g2_run_auth_uses_temp_key_file_and_cleans_up_on_exit_preserving_user_file(self, _nvml) -> None:
+        # Helper child script prints its argv and verifies the passed --api-key-file is readable
+        inspector_code = (
+            "import json, pathlib, sys; "
+            "argv = sys.argv[1:]; "
+            "idx = argv.index('--api-key-file'); "
+            "kf = argv[idx + 1]; "
+            "val = pathlib.Path(kf).read_text(encoding='utf-8').strip(); "
+            "pathlib.Path(argv[0]).write_text(json.dumps({'argv': argv, 'key_file': kf, 'key': val}), encoding='utf-8'); "
+            "sys.exit(0)"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. BASALT_API_KEY -> --api-key-file temp file, no plaintext in argv, deleted on exit
+            out1 = Path(tmp) / "out_env.json"
+            with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": "env-super-secret-xyz"}):
+                rc1 = cli_main(
+                    ["run", "--interval-s", "0.05", "--", sys.executable, "-B", "-c", inspector_code, str(out1)],
+                    stderr=io.StringIO(),
+                )
+            self.assertEqual(rc1, 0)
+            info1 = json.loads(out1.read_text(encoding="utf-8"))
+            self.assertEqual(info1["key"], "env-super-secret-xyz")
+            self.assertFalse(any("env-super-secret-xyz" in tok for tok in info1["argv"]))
+            self.assertFalse(Path(info1["key_file"]).exists(), "temporary env key file must be removed on exit")
+
+            # 2. Governor --api-key -> --api-key-file temp file, no plaintext in argv, deleted on exit
+            out2 = Path(tmp) / "out_cli.json"
+            with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""}):
+                rc2 = cli_main(
+                    [
+                        "run", "--interval-s", "0.05", "--api-key", "gov-super-secret-abc",
+                        "--", sys.executable, "-B", "-c", inspector_code, str(out2),
+                    ],
+                    stderr=io.StringIO(),
+                )
+            self.assertEqual(rc2, 0)
+            info2 = json.loads(out2.read_text(encoding="utf-8"))
+            self.assertEqual(info2["key"], "gov-super-secret-abc")
+            self.assertFalse(any("gov-super-secret-abc" in tok for tok in info2["argv"]))
+            self.assertFalse(Path(info2["key_file"]).exists(), "temporary cli key file must be removed on exit")
+
+            # 3. --auto-api-key without --write-key-file -> temp file, no plaintext in argv, deleted on exit
+            out3 = Path(tmp) / "out_auto.json"
+            with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""}):
+                rc3 = cli_main(
+                    [
+                        "run", "--interval-s", "0.05", "--auto-api-key",
+                        "--", sys.executable, "-B", "-c", inspector_code, str(out3),
+                    ],
+                    stderr=io.StringIO(),
+                )
+            self.assertEqual(rc3, 0)
+            info3 = json.loads(out3.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(info3["key"]), 24)
+            self.assertFalse(any(info3["key"] in tok for tok in info3["argv"]))
+            self.assertFalse(Path(info3["key_file"]).exists(), "temporary auto key file must be removed on exit")
+
+            # 4. --auto-api-key --write-key-file -> deleted on exit so a second run on the same path succeeds
+            wkf = Path(tmp) / "reusable.key"
+            out4 = Path(tmp) / "out_wkf.json"
+            with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""}):
+                for _ in range(2):
+                    rc4 = cli_main(
+                        [
+                            "run", "--interval-s", "0.05", "--auto-api-key", "--write-key-file", str(wkf),
+                            "--", sys.executable, "-B", "-c", inspector_code, str(out4),
+                        ],
+                        stderr=io.StringIO(),
+                    )
+                    self.assertEqual(rc4, 0)
+                    self.assertFalse(wkf.exists(), "--write-key-file created by governor must be removed on exit")
+
+            # 5. User-owned child --api-key-file MUST NOT be deleted on exit
+            user_kf = Path(tmp) / "user_owned.key"
+            user_kf.write_text("user-owned-secret-789\n", encoding="utf-8")
+            out5 = Path(tmp) / "out_user.json"
+            with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""}):
+                rc5 = cli_main(
+                    [
+                        "run", "--interval-s", "0.05",
+                        "--", sys.executable, "-B", "-c", inspector_code, str(out5), "--api-key-file", str(user_kf),
+                    ],
+                    stderr=io.StringIO(),
+                )
+            self.assertEqual(rc5, 0)
+            self.assertTrue(user_kf.exists(), "user-owned child --api-key-file must NEVER be deleted")
+            self.assertEqual(user_kf.read_text(encoding="utf-8").strip(), "user-owned-secret-789")
+
+    def test_g6_same_loopback_origin_and_error_messages(self) -> None:
+        # Loopback origin equivalence: localhost <-> 127.0.0.1 on same scheme & port
+        self.assertTrue(_same_loopback_origin("http://localhost:18080", "http://127.0.0.1:18080"))
+        self.assertTrue(_same_loopback_origin("http://127.0.0.1:18080", "http://localhost:18080"))
+        self.assertTrue(_same_loopback_origin("http://localhost:80", "http://127.0.0.1"))
+        self.assertFalse(_same_loopback_origin("http://localhost:18080", "http://127.0.0.1:18081"))
+        self.assertFalse(_same_loopback_origin("https://localhost:18080", "http://127.0.0.1:18080"))
+        self.assertFalse(_same_loopback_origin("http://[::1]:18080", "http://127.0.0.1:18080"))
+
+        # End-to-end verification: --url http://localhost:18080 matches [server] ready http://127.0.0.1:18080/v1
+        detected = detect_loopback_url_from_line("[server] ready  http://127.0.0.1:18080/v1  openai")
+        self.assertEqual(detected, "http://127.0.0.1:18080")
+        assert detected is not None
+        self.assertTrue(_same_loopback_origin(detected, "http://localhost:18080"))
+
+        # Missing child --api-key-file reports distinct read error message
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_kf = Path(tmp) / "does_not_exist.key"
+            err_buf = io.StringIO()
+            with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""}):
+                rc = cli_main(
+                    ["run", "--", "basalt.exe", "serve", "--api-key-file", str(missing_kf)],
+                    stderr=err_buf,
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("failed to read child --api-key-file", err_buf.getvalue())
+            self.assertNotIn("failed to write restricted API key file", err_buf.getvalue())
+
+        # Final except block redacts managed api_key while showing error type and concise reason
+        err_secret = io.StringIO()
+        with unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""}), \
+                unittest_mock.patch("basalt_flex_governor.cli.ManagedProcess", side_effect=OSError("boom with top-secret-val")):
+            rc_err = cli_main(
+                ["run", "--api-key", "top-secret-val", "--", "basalt.exe", "serve"],
+                stderr=err_secret,
+            )
+        self.assertEqual(rc_err, 1)
+        out_err = err_secret.getvalue()
+        self.assertIn("OSError", out_err)
+        self.assertIn("boom with ***", out_err)
+        self.assertNotIn("top-secret-val", out_err)
 
 
 if __name__ == "__main__":

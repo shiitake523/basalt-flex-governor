@@ -121,6 +121,7 @@ class GovernorLoop:
         self.last_host_sample: HostSample | None = None
         self._engine_ready_emitted = False
         self._loop_started_at: float | None = None
+        self._startup_wall_started_at: float | None = None
         self._child_handled = False
         self._worker: threading.Thread | None = None
         self._outcome: tuple[Action, HttpResponse, HostSample] | None = None
@@ -173,8 +174,29 @@ class GovernorLoop:
     def _check_startup_timeout(self, now: float, *, loading: bool = False) -> int | None:
         if self.mode != "run" or self._engine_ready_emitted:
             return None
+        if self._startup_wall_started_at is None:
+            self._startup_wall_started_at = now
+        total_elapsed = now - self._startup_wall_started_at
+        if total_elapsed >= self.config.startup_load_timeout_s:
+            self.logger.emit(
+                "startup_load_timeout",
+                mode=self.mode,
+                elapsed_s=round(total_elapsed, 3),
+                startup_load_timeout_s=self.config.startup_load_timeout_s,
+                url=self.client.base_url,
+            )
+            self._stderr.write(
+                f"[governor] error: engine exceeded total startup/load timeout of "
+                f"{self.config.startup_load_timeout_s}s (url={self.client.base_url}); terminating child tree.\n"
+            )
+            self._stderr.flush()
+            if self.child_process is not None:
+                self.child_process.terminate_tree()
+                self._child_handled = True
+            return 1
         if loading:
-            # Defer startup timeout while the engine actively reports loading=True.
+            # Defer startup timeout while the engine actively reports loading=True
+            # (bounded overall by startup_load_timeout_s).
             self._loop_started_at = now
             return None
         if self._loop_started_at is None:
@@ -346,6 +368,8 @@ class GovernorLoop:
         now = self._clock()
         if self._loop_started_at is None:
             self._loop_started_at = now
+        if self._startup_wall_started_at is None:
+            self._startup_wall_started_at = now
 
         if self.mode == "run" and (self.child_process is None or not self.child_process.ready.is_set()):
             self.policy.interrupt_observation()
@@ -462,6 +486,7 @@ class GovernorLoop:
     def run(self, *, max_ticks: int | None = None, install_signals: bool = True) -> int:
         """Run the control loop until child/target exits, stop_event is set, or max_ticks reached."""
         self._loop_started_at = self._clock()
+        self._startup_wall_started_at = self._loop_started_at
         self.logger.emit(
             "governor_start",
             mode=self.mode,

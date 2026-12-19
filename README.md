@@ -34,12 +34,12 @@ python -m basalt_flex_governor --help
 
 ### 1. `run` (Recommended)
 
-The child starts suspended and resumes after assignment to a Windows Job Object. Closing the governor terminates processes in the job. The governor propagates the direct child’s exit code. HTTP waits for a loopback `[server] ready` line from the child. An explicit `--url` must match that origin.
+The child starts suspended and resumes after assignment to a Windows Job Object. Closing the governor terminates processes in the job. The governor propagates the direct child's exit code. HTTP waits for a loopback `[server] ready` line from the child. An explicit `--url` must match that origin (`localhost` and `127.0.0.1` on the same scheme/port are treated as equivalent). When `BASALT_API_KEY` is set, the governor automatically writes a temporary user-restricted key file and passes `--api-key-file` to the child (never exposing the plaintext key in the child command line), removing the temporary file on exit.
 
 ```powershell
 $env:BASALT_API_KEY = "your-local-secret"
 basalt-flex-governor run --config .\configs\rtx5070_32gb_example.json --log-jsonl .\gov.jsonl -- `
-  .\bin\basalt.exe serve .\models\model.basalt --alias demo --api-key $env:BASALT_API_KEY `
+  .\bin\basalt.exe serve .\models\model.basalt --alias demo `
   --max-running 1 --max-context 65536 --kv int8 --drafter dflash2 --spec 8 --suffix-draft 0 `
   --resident-experts --resident-budget-gib 1.0 --vram-elastic --vram-reserve-mib 1536 `
   --exp "elastic_kv_vram=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25"
@@ -74,8 +74,8 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 
 The server requires authentication on control endpoints when a key is configured. A child `--api-key-file` cannot be combined with another key source.
 
-1. **Explicit key (`--api-key` in child command, governor `--api-key`, or `BASALT_API_KEY`)**: full control enabled (idle grow, mid-decode `RAM_MID` shrink, mid-decode `/v1/ram/grow`, and optional VRAM guard).
-2. **`--auto-api-key`** requires other key sources to be unset. With `--write-key-file <path>`, the governor creates a new user-only file and passes its path via `--api-key-file`. Existing files are rejected. Without a file, the key appears in the child command line.
+1. **Explicit key (`BASALT_API_KEY`, governor `--api-key`, or explicit child `--api-key` / `--api-key-file`)**: full control enabled (idle grow, mid-decode `RAM_MID` shrink, mid-decode `/v1/ram/grow`, and optional VRAM guard). When supplied via `BASALT_API_KEY` or governor `--api-key`, the governor creates a temporary protected-DACL key file, passes `--api-key-file <path>` to the child (no plaintext key in child argv), and unlinks it on exit. Explicit user-supplied child `--api-key` or `--api-key-file` flags are respected as-is, and user-owned key files are never deleted.
+2. **`--auto-api-key`** requires other key sources to be unset. Both with and without `--write-key-file <path>`, the governor creates a new user-only protected-DACL key file, passes its path via `--api-key-file` (no plaintext key in child argv), rejects existing files, and automatically removes the created file on exit.
 3. **No key configured**: launches the child without authentication, logs a clear warning, and automatically disables `POST /v1/ram/grow` while keeping idle RAM grow, mid-decode `RAM_MID` shrink, and VRAM guard available.
 
 ## Control Priority & Safety Constraints
@@ -92,7 +92,7 @@ Evaluated strictly top-to-bottom on a single control loop (`interval_s = 0.5` de
 ## Known Limitations (v0.1)
 
 - Primary target is Windows 11 x64 (Win32 `GlobalMemoryStatusEx` and Job Objects).
-- **Startup timeout (`startup_timeout_s`, default `120 s`, max `600 s`)**: in `run` mode, the governor terminates the child tree if initial `engine_ready` (`loaded: true, loading: false`) is not reached within `startup_timeout_s`. While `/v1/status` actively reports `loading: true`, the timeout is deferred so large or cold-SSD model loads are not aborted mid-load. Servers started with `--lazy` or `--no-autoload` (which stay `loaded: false, loading: false` until a request or `/load`) will hit `startup_timeout_s` in unattended `run` mode; use `attach` mode for lazy or manual-load workflows.
+- **Startup timeout (`startup_timeout_s`, default `120 s`, max `600 s`; total load cap `startup_load_timeout_s`, default `900 s`, max `3600 s`)**: in `run` mode, the governor terminates the child tree if initial `engine_ready` (`loaded: true, loading: false`) is not reached within `startup_timeout_s`. While `/v1/status` actively reports `loading: true`, the timeout is deferred up to `startup_load_timeout_s` so large or cold-SSD model loads are not aborted prematurely while still bounding hung loads. Servers started with `--lazy` or `--no-autoload` (which stay `loaded: false, loading: false` until a request or `/load`) will hit `startup_timeout_s` in unattended `run` mode; use `attach` mode for lazy or manual-load workflows.
 - P1 and P3 use only direct NVML. Cached `machine.gpu` is diagnostic. Default age limits are 100 ms for host measurements and 1,000 ms from the start of status retrieval (`status_fresh_ms`).
 - One P3 worker allows P0 evaluation during the server’s wait of up to 120 seconds. The client defaults to `grow_http_timeout_s=35`. An unknown result blocks growth until the engine changes or a matching terminal ticket has zero reservation. With no expected ID, expiry requires zero reservation, no ID advance, an ended epoch and at least 35 seconds since submission.
 - `run` reports 86 on direct child exit 86, server output `the engine exited (code 86)`, or a new `RAM_GROW_FAULT` in the tracked log generation. A lone `child_exit` is unconfirmed. HTTP alone cannot establish a silent nested engine’s exit code. `attach` never terminates its target.

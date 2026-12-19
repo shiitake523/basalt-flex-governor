@@ -126,6 +126,10 @@ class PolicyEngine:
         # P0 shrink state
         self.shrink_pressure_ticks: int = 0
         self.shrink_cooldown_until: float = 0.0
+        self._last_shrink_sent_at: float = -math.inf
+        self._last_shrink_target_mib: int | None = None
+        self._last_shrink_raw_deficit_mib: float = 0.0
+        self._pending_shrink_raw_deficit_mib: float | None = None
 
         # OS working-set trim detector
         self.prev_ram_free_mib: float | None = None
@@ -168,6 +172,10 @@ class PolicyEngine:
         self.vram_high_since = None
         self.current_vram_reserve_mib = self.config.base_vram_reserve_mib
         self.shrink_pressure_ticks = 0
+        self._last_shrink_sent_at = -math.inf
+        self._last_shrink_target_mib = None
+        self._last_shrink_raw_deficit_mib = 0.0
+        self._pending_shrink_raw_deficit_mib = None
 
     def _prune_io_history(self, now: float) -> int:
         while self.io_history and (now - self.io_history[0][0]) > 60.0:
@@ -204,11 +212,33 @@ class PolicyEngine:
         previous = lock["prev_ticket_id"]
         epochs = tuple(_opt_pos_int(ram.get(k)) for k in ("request_epoch", "slot_epoch"))
         ended = in_flight == 0 or (None not in epochs and epochs != (lock["request_epoch"], lock["slot_epoch"]))
-        if expected is None and seq <= previous and ended and now - lock["sent_at"] >= 35.0:
-            self.events.append(("unknown_expired_cleared", {"prev_ticket_id": previous}))
+        if seq <= previous:
+            if expected is None and ended and now - lock["sent_at"] >= 35.0:
+                self.events.append(("unknown_expired_cleared", {"prev_ticket_id": previous}))
+                self.unknown_lock = None
+            return
+        if (
+            (expected is not None and seq > expected)
+            or (
+                expected is None
+                and not _ticket_matches(last, lock)
+                and last.get("status") in ("applied", "refused", "stale")
+            )
+        ):
+            self.events.append(
+                (
+                    "unknown_superseded_cleared",
+                    {
+                        "prev_ticket_id": previous,
+                        "expected_id": expected,
+                        "observed_id": seq,
+                    },
+                )
+            )
+            self._backoff(now)
             self.unknown_lock = None
             return
-        if seq <= previous or (expected is not None and seq != expected) or not _ticket_matches(last, lock):
+        if (expected is not None and seq != expected) or not _ticket_matches(last, lock):
             return
         if last.get("status") == "applied":
             self.io_history.append((now, lock["delta_mib"]))
@@ -308,26 +338,63 @@ class PolicyEngine:
 
         if in_flight == 0 and (ram.get("pending") is not None or vram_info.get("pending") is not None):
             return invalid("resize_pending")
-        if ram_dynamic > 0 and (ram_pressure or commit_pressure):
-            self.shrink_pressure_ticks += 1
+        if ram_pressure or commit_pressure:
+            if ram.get("pending") is not None:
+                self.shrink_pressure_ticks = 0
+                self.interrupt_observation(vram_only=True)
+                return Action("noop", "HOLD", reason="p0_shrink_pending")
+            pending_free = _opt_nonneg_int(ram.get("ram_pending_free_mib")) or 0
+            ram_deficit = max(0.0, self.config.ram_shrink_trigger_mib - host.ram_free_mib)
+            commit_deficit = max(0.0, self.config.commit_shrink_trigger_mib - host.commit_free_mib)
+            raw_deficit = max(ram_deficit, commit_deficit)
+            net_deficit = raw_deficit - pending_free
+            if pending_free > 0 and net_deficit <= 0.0:
+                self.shrink_pressure_ticks = 0
+                self.interrupt_observation(vram_only=True)
+                return Action(
+                    "noop",
+                    "HOLD",
+                    reason="p0_pending_free_draining",
+                    details={
+                        "raw_deficit_mib": round(raw_deficit, 1),
+                        "pending_free_mib": pending_free,
+                    },
+                )
+            if (
+                self.config.shrink_reissue_interval_s > 0.0
+                and (now - self._last_shrink_sent_at) < self.config.shrink_reissue_interval_s
+                and raw_deficit <= self._last_shrink_raw_deficit_mib
+            ):
+                self.shrink_pressure_ticks = 0
+                self.interrupt_observation(vram_only=True)
+                return Action("noop", "HOLD", reason="p0_shrink_settling")
+            if ram_dynamic > 0:
+                self.shrink_pressure_ticks += 1
+            else:
+                self.shrink_pressure_ticks = 0
         else:
+            pending_free = 0
+            raw_deficit = 0.0
+            net_deficit = 0.0
             self.shrink_pressure_ticks = 0
 
         if self.shrink_pressure_ticks:
             self.interrupt_observation(vram_only=True)
             if ram.get("elastic") is not True or (in_flight > 0 and ram.get("mid_decode") is not True):
                 return invalid("p0_shrink_unsupported")
-        if self.shrink_pressure_ticks >= self.config.shrink_consecutive_ticks:
-            ram_deficit = max(0.0, self.config.ram_shrink_trigger_mib - host.ram_free_mib)
-            commit_deficit = max(0.0, self.config.commit_shrink_trigger_mib - host.commit_free_mib)
-            shrink_delta = int(math.ceil(max(ram_deficit, commit_deficit) + self.config.shrink_recovery_margin_mib))
+        if self.shrink_pressure_ticks >= self.config.shrink_consecutive_ticks and net_deficit > 0.0:
+            shrink_delta = int(math.ceil(net_deficit + self.config.shrink_recovery_margin_mib))
             target = max(ram_fixed, ram_resident - shrink_delta)
             if target < ram_resident:
+                self._pending_shrink_raw_deficit_mib = raw_deficit
                 details = {
                     "ram_free_mib": round(host.ram_free_mib, 1),
                     "commit_free_mib": round(host.commit_free_mib, 1),
                     "ram_resident_mib": ram_resident,
                     "ram_fixed_mib": ram_fixed,
+                    "raw_deficit_mib": round(raw_deficit, 1),
+                    "pending_free_mib": pending_free,
+                    "net_deficit_mib": round(net_deficit, 1),
                     "shrink_delta_mib": shrink_delta,
                     "in_flight": in_flight,
                 }
@@ -360,20 +427,12 @@ class PolicyEngine:
         if ram_pressure or commit_pressure:
             self.interrupt_observation(vram_only=True)
             return Action("noop", "HOLD", reason="p0_pressure_active")
-        if pending_grow or self.unknown_lock is not None:
-            self.interrupt_observation(vram_only=True)
-            return Action("noop", "HOLD", reason="unknown_grow_lock" if self.unknown_lock else "grow_in_progress")
-        for key in ("ram_pending_free_mib", "ram_stranded_mib", "ram_ssd_experts", "grow_reserved_mib"):
-            if _opt_nonneg_int(ram.get(key)) is None:
-                return invalid("missing_or_invalid_ram_field:" + key)
-        for obj, keys in ((ram, ("elastic", "mid_decode", "mid_decode_grow", "mid_decode_grow_spec")),
-                          (vram_info, ("elastic", "evict"))):
-            if any(type(obj.get(k)) is not bool for k in keys):
-                return invalid("invalid_capability")
-            if "pending" not in obj or obj["pending"] is not None:
-                return invalid("ram_pending" if obj is ram else "vram_pending")
-        if status["expert_switching"] or ram["grow_reserved_mib"] != 0:
-            return invalid("expert_switching" if status["expert_switching"] else "grow_reserved_nonzero")
+        if any(type(vram_info.get(k)) is not bool for k in ("elastic", "evict")):
+            return invalid("invalid_capability")
+        if "pending" not in vram_info or vram_info["pending"] is not None:
+            return invalid("vram_pending")
+        if status["expert_switching"]:
+            return invalid("expert_switching")
         if self.vram_requested_reserve_mib is not None or now < self.vram_backoff_until:
             return invalid("vram_pending_or_backoff")
         vram_regrow_pending = False
@@ -452,6 +511,17 @@ class PolicyEngine:
                     self.vram_high_since = None
 
         # ------------------------------------------------------------------ Shared Grow Gates (P2 & P3)
+        if pending_grow or self.unknown_lock is not None:
+            return Action("noop", "HOLD", reason="unknown_grow_lock" if self.unknown_lock else "grow_in_progress")
+        for key in ("ram_pending_free_mib", "ram_stranded_mib", "ram_ssd_experts", "grow_reserved_mib"):
+            if _opt_nonneg_int(ram.get(key)) is None:
+                return Action("noop", "HOLD", reason="missing_or_invalid_ram_field:" + key)
+        if any(type(ram.get(k)) is not bool for k in ("elastic", "mid_decode", "mid_decode_grow", "mid_decode_grow_spec")):
+            return Action("noop", "HOLD", reason="invalid_capability")
+        if "pending" not in ram or ram["pending"] is not None:
+            return Action("noop", "HOLD", reason="ram_pending")
+        if ram["grow_reserved_mib"] != 0:
+            return Action("noop", "HOLD", reason="grow_reserved_nonzero")
         if now < self.shrink_cooldown_until:
             return Action("noop", "HOLD", reason="shrink_cooldown")
         if now < self.trim_settle_until:
@@ -642,8 +712,15 @@ class PolicyEngine:
                 return summary
             self.shrink_pressure_ticks = 0
             if confirmed or response.status_code in (0, 200, 202, 503, 504):
+                self._last_shrink_sent_at = now
+                self._last_shrink_target_mib = int(action.payload["resident_budget_mib"])
+                raw_def = self._pending_shrink_raw_deficit_mib
+                if raw_def is None:
+                    raw_def = float(action.details.get("raw_deficit_mib", 0.0))
+                self._last_shrink_raw_deficit_mib = raw_def
                 self.shrink_cooldown_until = max(self.shrink_cooldown_until, now + self.config.shrink_cooldown_s)
                 summary["cooldown_until_mono"] = round(self.shrink_cooldown_until, 3)
+            self._pending_shrink_raw_deficit_mib = None
             return summary
 
         if action.kind in ("vram_evict", "vram_regrow"):

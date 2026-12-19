@@ -233,6 +233,15 @@ class TestBasaltClient(unittest.TestCase):
         self.assertFalse(client.adopt_base_url_once("http://127.0.0.1:9999"))
         self.assertEqual(client.base_url, "http://127.0.0.1:18080")
 
+    def test_g6_oversize_response_with_content_length_returns_response_too_large(self) -> None:
+        oversize_body = b"{" + b"a" * ((1 << 20) + 1024) + b"}"
+        self.mock.raw_override = (200, oversize_body)
+        client = BasaltClient(self.mock.url, api_key="secret-test-key")
+        resp = client.get_status()
+        self.assertFalse(resp.ok)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.error, "response_too_large")
+
 
 if __name__ == "__main__":
     unittest.main()

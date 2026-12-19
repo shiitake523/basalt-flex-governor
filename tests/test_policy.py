@@ -445,6 +445,141 @@ class TestPolicyEngine(unittest.TestCase):
             self.assertIsNotNone(pol_lock.unknown_lock, f"expected unknown_lock for {err_resp}")
             self.assertTrue(res.get("unknown_locked"))
 
+    def test_g1_p0_pending_free_prevents_overshoot_and_allows_worsening_shrink(self) -> None:
+        cfg = GovernorConfig(
+            ram_shrink_trigger_mib=3072,
+            shrink_recovery_margin_mib=512,
+            shrink_consecutive_ticks=2,
+            shrink_reissue_interval_s=3.0,
+        )
+        pol = PolicyEngine(cfg)
+        st = _make_status(in_flight=1, ram_resident=8192, ram_fixed=512, ram_dynamic=7680, ram_pending_free=0)
+
+        # Deficit = 3072 - 2500 = 572, + 512 margin = 1084 -> first shrink fires on tick 2
+        a1 = pol.evaluate(100.0, _make_host(100.0, ram_free=2500.0), st, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a1.kind, "noop")
+        a2 = pol.evaluate(100.5, _make_host(100.5, ram_free=2500.0), st, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a2.kind, "ram_mid_shrink")
+        self.assertEqual(a2.payload["resident_budget_mib"], 8192 - 1084)
+        pol.on_action_result(100.5, a2, _resp(200, {"status": "ok", "resident_budget_mib": 8192 - 1084}))
+
+        # Engine reports 1084 MiB pending free while OS ram_free has not yet recovered (deficit still <= 1084)
+        st_draining = _make_status(
+            in_flight=1,
+            ram_resident=8192 - 1084,
+            ram_fixed=512,
+            ram_dynamic=7680 - 1084,
+            ram_pending_free=1084,
+        )
+        # 6 seconds (12 ticks at 0.5s) -> must NOT issue a second shrink even with deficit=1084 (ram_free=1988)
+        for i in range(1, 13):
+            t = 100.5 + i * 0.5
+            act = pol.evaluate(t, _make_host(t, ram_free=1988.0), st_draining, auth_enabled=True, is_loopback=True)
+            self.assertEqual(act.kind, "noop", f"unexpected shrink at tick {i}")
+            self.assertEqual(act.reason, "p0_pending_free_draining")
+
+        # When pressure worsens beyond pending_free (ram_free=1500 -> raw_deficit=1572, net_deficit=488 > 0),
+        # additional shrink fires after consecutive ticks with shrink_delta = ceil(488 + 512) = 1000
+        a_w1 = pol.evaluate(107.0, _make_host(107.0, ram_free=1500.0), st_draining, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_w1.kind, "noop")
+        a_w2 = pol.evaluate(107.5, _make_host(107.5, ram_free=1500.0), st_draining, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_w2.kind, "ram_mid_shrink")
+        self.assertEqual(a_w2.payload["resident_budget_mib"], (8192 - 1084) - 1000)
+
+    def test_g1_p0_pending_command_and_reissue_settling_and_corrupt_pending_free_fallback(self) -> None:
+        cfg = GovernorConfig(shrink_consecutive_ticks=2, shrink_reissue_interval_s=3.0)
+        pol = PolicyEngine(cfg)
+
+        # ram.pending != None while in_flight > 0 holds with p0_shrink_pending and resets counter
+        st_pend = _make_status(in_flight=1, ram_resident=4096, ram_fixed=512, ram_dynamic=3584, ram_pending={"budget": 3000})
+        a_p = pol.evaluate(100.0, _make_host(100.0, ram_free=2000.0), st_pend, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_p.kind, "noop")
+        self.assertEqual(a_p.reason, "p0_shrink_pending")
+        self.assertEqual(pol.shrink_pressure_ticks, 0)
+
+        # Even if ram_pending_free_mib is corrupt/missing, P0 falls back to 0 and still shrinks safely
+        st_corrupt = _make_status(in_flight=1, ram_resident=4096, ram_fixed=512, ram_dynamic=3584)
+        st_corrupt["ram"]["ram_pending_free_mib"] = "bad"
+        self.assertEqual(pol.evaluate(101.0, _make_host(101.0, ram_free=2500.0), st_corrupt, auth_enabled=True, is_loopback=True).kind, "noop")
+        a_s = pol.evaluate(101.5, _make_host(101.5, ram_free=2500.0), st_corrupt, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_s.kind, "ram_mid_shrink")
+        pol.on_action_result(101.5, a_s, _resp(200, {"status": "ok", "resident_budget_mib": a_s.payload["resident_budget_mib"]}))
+
+        # During shrink_reissue_interval_s (3.0s), same pressure holds with p0_shrink_settling
+        st_after = _make_status(in_flight=1, ram_resident=3012, ram_fixed=512, ram_dynamic=2500, ram_pending_free=0)
+        a_settle = pol.evaluate(102.5, _make_host(102.5, ram_free=2500.0), st_after, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_settle.kind, "noop")
+        self.assertEqual(a_settle.reason, "p0_shrink_settling")
+
+        # Engine change resets reissue settling state immediately
+        st_new_eng = _make_status(engine_id="2002.1", in_flight=1, ram_resident=4096, ram_fixed=512, ram_dynamic=3584)
+        self.assertEqual(pol.evaluate(103.0, _make_host(103.0, ram_free=2500.0), st_new_eng, auth_enabled=True, is_loopback=True).reason, "p0_pressure_active")
+        a_new = pol.evaluate(103.5, _make_host(103.5, ram_free=2500.0), st_new_eng, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_new.kind, "ram_mid_shrink")
+
+    def test_g3_unknown_lock_superseded_by_other_client_and_p1_vram_evict_independent(self) -> None:
+        # Case 1: expected_id known (503 with id=2), another client advances last_grow.id to 3
+        cfg = GovernorConfig(
+            enable_vram_guard=True,
+            vram_low_water_mib=1024,
+            vram_low_consecutive_ticks=2,
+            backoff_base_s=15.0,
+        )
+        pol = PolicyEngine(cfg)
+        st = _make_status(in_flight=1, engine_id="900.1", request_epoch=10, slot_epoch=20, last_grow={"id": 1})
+        a_grow = pol.evaluate(100.0, _make_host(100.0, vram_free=4096.0), st, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_grow.kind, "ram_mid_grow")
+        pol.on_action_result(100.0, a_grow, _resp(503, {"id": 2, "status": "unknown"}))
+        self.assertIsNotNone(pol.unknown_lock)
+
+        # While still in unknown_lock (even with grow_reserved_mib > 0), P1 VRAM evict MUST NOT be blocked
+        st_locked = _make_status(in_flight=1, engine_id="900.1", request_epoch=10, slot_epoch=20, grow_reserved=386, last_grow={"id": 1})
+        h_v1 = pol.evaluate(101.0, _make_host(101.0, vram_free=500.0), st_locked, auth_enabled=True, is_loopback=True)
+        self.assertEqual(h_v1.reason, "unknown_grow_lock")
+        self.assertEqual(pol.vram_low_ticks, 1)
+        a_evict = pol.evaluate(101.5, _make_host(101.5, vram_free=500.0), st_locked, auth_enabled=True, is_loopback=True)
+        self.assertEqual(a_evict.kind, "vram_evict")
+        self.assertEqual(a_evict.priority, "P1")
+
+        # If server returns 409 busy on P1, _vram_error applies backoff safely and allows retry after backoff
+        pol.on_action_result(101.5, a_evict, _resp(409, {"status": "busy"}))
+        self.assertGreater(pol.vram_backoff_until, 101.5)
+        self.assertTrue(any(ev[0] == "vram_resize_error" for ev in pol.events))
+        pol.events.clear()
+
+        # After backoff expires, another client's ticket (id=3 > expected 2) with grow_reserved=0 clears unknown_lock
+        st_superseded = _make_status(
+            in_flight=1,
+            engine_id="900.1",
+            request_epoch=10,
+            slot_epoch=20,
+            grow_reserved=0,
+            last_grow={"id": 3, "engine_id": "900.1", "request_epoch": 99, "slot_epoch": 99, "delta_mib": 128, "status": "applied"},
+        )
+        h_after = pol.evaluate(120.0, _make_host(120.0, vram_free=4096.0), st_superseded, auth_enabled=True, is_loopback=True)
+        self.assertIsNone(pol.unknown_lock)
+        self.assertEqual(h_after.reason, "mid_grow_backoff")
+        self.assertTrue(any(ev[0] == "unknown_superseded_cleared" for ev in pol.events))
+
+        # Case 2: expected_id is None (timeout), other client non-matching terminal ticket clears unknown_lock
+        pol2 = PolicyEngine(GovernorConfig(backoff_base_s=15.0))
+        a2 = pol2.evaluate(200.0, _make_host(200.0), st, auth_enabled=True, is_loopback=True)
+        pol2.on_action_result(200.0, a2, _resp(0, None, error="timeout"))
+        self.assertIsNotNone(pol2.unknown_lock)
+        self.assertIsNone(pol2.unknown_lock["expected_id"])
+        st_other_term = _make_status(
+            in_flight=1,
+            engine_id="900.1",
+            request_epoch=10,
+            slot_epoch=20,
+            grow_reserved=0,
+            last_grow={"id": 2, "engine_id": "900.1", "request_epoch": 55, "slot_epoch": 66, "delta_mib": 128, "status": "refused"},
+        )
+        h2 = pol2.evaluate(205.0, _make_host(205.0), st_other_term, auth_enabled=True, is_loopback=True)
+        self.assertIsNone(pol2.unknown_lock)
+        self.assertEqual(h2.reason, "mid_grow_backoff")
+        self.assertTrue(any(ev[0] == "unknown_superseded_cleared" for ev in pol2.events))
+
 
 if __name__ == "__main__":
     unittest.main()

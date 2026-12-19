@@ -477,3 +477,56 @@ class LoopSafety(unittest.TestCase):
         self.assertEqual(loop.step_once(), 1)
         self.assertIsNotNone(child.poll())
         self.assertIn("did not become ready within 5.0s", err_buf.getvalue())
+
+    def test_g6_loading_true_exceeding_startup_load_timeout_terminates(self):
+        now_box = [100.0]
+
+        def clock():
+            return now_box[0]
+
+        cfg = GovernorConfig(startup_timeout_s=5.0, startup_load_timeout_s=30.0)
+        child = ManagedProcess([sys.executable, "-B", "-c", "import time; time.sleep(30)"], forward_output=False)
+        self.addCleanup(child.terminate_tree)
+        child.ready.set()
+
+        status = _make_status(in_flight=0)
+        status["loaded"] = False
+        status["loading"] = True
+        client = Mock(is_loopback=True)
+        client.base_url = "http://127.0.0.1:18080"
+        client.get_status.side_effect = lambda: replace(_resp(200, status), started_at=now_box[0])
+        probe = Mock()
+        probe.sample.side_effect = lambda **kwargs: _make_host(now_box[0])
+        err_buf = io.StringIO()
+
+        loop = GovernorLoop(
+            config=cfg,
+            client=client,
+            policy=PolicyEngine(cfg),
+            probe=probe,
+            logger=self.log,
+            mode="run",
+            child_process=child,
+            clock=clock,
+            auth_enabled=True,
+            stderr=err_buf,
+        )
+
+        # Within startup_load_timeout_s (30.0s): deferred normally
+        self.assertIsNone(loop.step_once())
+        now_box[0] = 125.0
+        self.assertIsNone(loop.step_once())
+        self.assertIsNone(child.poll())
+
+        # Exceeding startup_load_timeout_s (130.5 - 100.0 = 30.5 >= 30.0): must terminate with exit 1
+        now_box[0] = 130.5
+        self.assertEqual(loop.step_once(), 1)
+        self.assertIsNotNone(child.poll())
+        self.assertIn("30.0s", err_buf.getvalue())
+        self.log.emit.assert_any_call(
+            "startup_load_timeout",
+            mode="run",
+            elapsed_s=30.5,
+            startup_load_timeout_s=30.0,
+            url="http://127.0.0.1:18080",
+        )

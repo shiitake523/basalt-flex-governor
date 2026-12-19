@@ -80,6 +80,12 @@ class TestGovernorConfig(unittest.TestCase):
             GovernorConfig(base_vram_reserve_mib=4096, vram_max_reserve_mib=2048)
         with self.assertRaises(ValueError):
             GovernorConfig(backoff_base_s=60.0, backoff_max_s=30.0)
+        with self.assertRaises(ValueError):
+            GovernorConfig(startup_timeout_s=120.0, startup_load_timeout_s=60.0)
+        with self.assertRaises(ValueError):
+            GovernorConfig(startup_load_timeout_s=4000.0)
+        with self.assertRaises(ValueError):
+            GovernorConfig(shrink_reissue_interval_s=-1.0)
 
     def test_with_overrides_validates_and_rejects_unknown(self) -> None:
         cfg = GovernorConfig().with_overrides(dry_run=True, wide_width_mib=0)

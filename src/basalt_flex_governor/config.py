@@ -54,6 +54,7 @@ class GovernorConfig:
     http_timeout_s: float = 5.0
     grow_http_timeout_s: float = 35.0
     startup_timeout_s: float = 120.0
+    startup_load_timeout_s: float = 900.0
     gpu_index: int = 0
 
     # P0: Emergency RAM / commit shrink
@@ -62,6 +63,7 @@ class GovernorConfig:
     shrink_recovery_margin_mib: int = 512
     shrink_consecutive_ticks: int = 2
     shrink_step_mib: int = 512
+    shrink_reissue_interval_s: float = 3.0
     shrink_cooldown_s: float = 60.0
 
     # P1: Opt-in VRAM pressure guard
@@ -125,6 +127,11 @@ class GovernorConfig:
             "startup_timeout_s",
             _check_float("startup_timeout_s", self.startup_timeout_s, min_value=1.0, max_value=600.0),
         )
+        object.__setattr__(
+            self,
+            "startup_load_timeout_s",
+            _check_float("startup_load_timeout_s", self.startup_load_timeout_s, min_value=1.0, max_value=3600.0),
+        )
         _check_int("gpu_index", self.gpu_index, min_value=0, max_value=64)
 
         _check_int("ram_shrink_trigger_mib", self.ram_shrink_trigger_mib, min_value=256, max_value=1048576)
@@ -132,6 +139,11 @@ class GovernorConfig:
         _check_int("shrink_recovery_margin_mib", self.shrink_recovery_margin_mib, min_value=0, max_value=16384)
         _check_int("shrink_consecutive_ticks", self.shrink_consecutive_ticks, min_value=1, max_value=60)
         _check_int("shrink_step_mib", self.shrink_step_mib, min_value=64, max_value=16384)
+        object.__setattr__(
+            self,
+            "shrink_reissue_interval_s",
+            _check_float("shrink_reissue_interval_s", self.shrink_reissue_interval_s, min_value=0.0, max_value=300.0),
+        )
         object.__setattr__(
             self,
             "shrink_cooldown_s",
@@ -242,6 +254,11 @@ class GovernorConfig:
         if self.backoff_max_s < self.backoff_base_s:
             raise ValueError(
                 f"backoff_max_s ({self.backoff_max_s}) must be >= backoff_base_s ({self.backoff_base_s})"
+            )
+        if self.startup_load_timeout_s < self.startup_timeout_s:
+            raise ValueError(
+                f"startup_load_timeout_s ({self.startup_load_timeout_s}) must be >= "
+                f"startup_timeout_s ({self.startup_timeout_s})"
             )
 
     @classmethod

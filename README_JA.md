@@ -34,12 +34,12 @@ python -m basalt_flex_governor --help
 
 ### 1. `run`（推奨・基本）
 
-子を停止状態で生成し、Windows Job Object に登録してから実行します。監督終了時には Job 内のプロセスを終了し、直接の子が終了した場合は終了コードを伝播します。子のループバック `[server] ready` 行を確認するまでは HTTP 通信を行いません。明示した `--url` はこの接続先と一致させてください。
+子を停止状態で生成し、Windows Job Object に登録してから実行します。監督終了時には Job 内のプロセスを終了し、直接の子が終了した場合は終了コードを伝播します。子のループバック `[server] ready` 行を確認するまでは HTTP 通信を行いません。明示した `--url` はこの接続先と一致させてください（同一 scheme・同一 port の `localhost` と `127.0.0.1` は同値として扱います）。`$env:BASALT_API_KEY` を設定すると、監督が自動的に保護 DACL の一時鍵ファイルを作成して子へ `--api-key-file` 経由で安全に引き渡し（子のコマンドラインへ平文キーを露出させない）、終了時に一時ファイルを自動削除します。
 
 ```powershell
 $env:BASALT_API_KEY = "your-local-secret"
 basalt-flex-governor run --config .\configs\rtx5070_32gb_example.json --log-jsonl .\gov.jsonl -- `
-  .\bin\basalt.exe serve .\models\model.basalt --alias demo --api-key $env:BASALT_API_KEY `
+  .\bin\basalt.exe serve .\models\model.basalt --alias demo `
   --max-running 1 --max-context 65536 --kv int8 --drafter dflash2 --spec 8 --suffix-draft 0 `
   --resident-experts --resident-budget-gib 1.0 --vram-elastic --vram-reserve-mib 1536 `
   --exp "elastic_kv_vram=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25"
@@ -74,8 +74,8 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 
 公開版の `--api-key` は制御 API に認証を要求します。子の `--api-key-file` と他のキー指定は併用できません。
 
-1. **明示キー指定（子コマンドの `--api-key`、監督の `--api-key`、または環境変数 `BASALT_API_KEY`）**：全機能（アイドル拡張・推論中 `RAM_MID` 縮小・推論中 `/v1/ram/grow`・任意の VRAM 制御）を有効化します。
-2. **`--auto-api-key`** は他のキー指定を解除して使用します。`--write-key-file <path>` を併用すると、現ユーザー専用の新規ファイルを作成し、子には `--api-key-file` でパスを渡します。既存ファイルは拒否します。ファイルを使わない場合は子のコマンドラインにキーが含まれます。
+1. **明示キー指定（環境変数 `BASALT_API_KEY`、監督の `--api-key`、または子コマンドの `--api-key` / `--api-key-file`）**：全機能（アイドル拡張・推論中 `RAM_MID` 縮小・推論中 `/v1/ram/grow`・任意の VRAM 制御）を有効化します。`BASALT_API_KEY` または監督の `--api-key` を使用した場合、監督は保護 DACL の一時鍵ファイルを作成して `--api-key-file <path>` で子へ安全に引き渡し（子のコマンドラインへ平文キーを載せない）、終了時に自動削除します。子コマンドへ明示された `--api-key` / `--api-key-file` はそのまま尊重し、ユーザー所有の既存 `--api-key-file` は絶対に削除しません。
+2. **`--auto-api-key`** は他のキー指定を解除して使用します。`--write-key-file <path>` の指定有無にかかわらず現ユーザー専用の保護 DACL 新規ファイルを作成し、子には `--api-key-file` でパスを渡します（子のコマンドラインへ平文キーは露出させません）。既存ファイルは拒否し、監督が作成した鍵ファイルは終了時に自動削除します。
 3. **未指定（無認証起動）**：勝手にキーを注入せず無認証のまま起動し、起動警告を出して `POST /v1/ram/grow` を自動抑止します（アイドル時 RAM 拡張・推論中 `RAM_MID` 縮小・VRAM 制御は利用可能）。
 
 ## 制御優先順位と安全制約
@@ -92,7 +92,7 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 ## 制約事項（v0.1）
 
 - 主対象は Windows 11 x64（Win32 `GlobalMemoryStatusEx` および Job Object）です。
-- **起動タイムアウト（`startup_timeout_s`、既定 `120 s`・上限 `600 s`）**：`run` モードでは初回の `engine_ready`（`loaded: true, loading: false`）へ到達するまで待機し、超過すると子プロセスツリーを安全終了します。`/v1/status` が `loading: true` を返している間はタイムアウトを自動延長するため、大型モデルやコールド SSD でのロード途中で打ち切られることはありません。一方、`--lazy` や `--no-autoload` 付き起動（リクエストや `/load` まで `loaded: false, loading: false` のまま待機する構成）は無人 `run` モードではタイムアウト対象となるため、手動・遅延ロード構成では `attach` モードを使用してください。
+- **起動タイムアウト（`startup_timeout_s`、既定 `120 s`・上限 `600 s`／総ロード上限 `startup_load_timeout_s`、既定 `900 s`・上限 `3600 s`）**：`run` モードでは初回の `engine_ready`（`loaded: true, loading: false`）へ到達するまで待機し、超過すると子プロセスツリーを安全終了します。`/v1/status` が `loading: true` を返している間は `startup_load_timeout_s` を上限としてタイムアウトを自動延長するため、大型モデルやコールド SSD でのロード途中で打ち切られず、かつロードハングも有限時間で終了できます。一方、`--lazy` や `--no-autoload` 付き起動（リクエストや `/load` まで `loaded: false, loading: false` のまま待機する構成）は無人 `run` モードではタイムアウト対象となるため、手動・遅延ロード構成では `attach` モードを使用してください。
 - P1 / P3 は直接 NVML のみを使用します。`machine.gpu` は診断用のキャッシュです。ホスト計測は既定 100 ms、status は取得開始から既定 1,000 ms（`status_fresh_ms`）を超えると無効です。
 - P3 専用ワーカーは最大1本です。サーバー側の待機上限は120秒で、クライアントの `grow_http_timeout_s` は既定35秒です。応答待ちの間も P0 を評価します。不明な結果はエンジン変更または予約ゼロとチケットの一致を確認するまで保留します。ID 不明時に限り、予約ゼロ、ID の進展なし、対象エポック終了、送信から35秒以上がそろえば解除します。
 - `run` は直接の子の終了コード86、サーバーの `the engine exited (code 86)`、当該ログ世代の新しい `RAM_GROW_FAULT` を根拠に86を報告します。`child_exit` 単独では未確定です。出力もログもない配下エンジンの終了理由を HTTP だけで確定することはできません。`attach` は監視対象を終了させません。

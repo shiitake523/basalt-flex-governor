@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ from typing import Any, Callable, Sequence
 from basalt_flex_governor.sensors import HostSample
 
 EXIT_CODE_RAM_GROW_FAULT = 86
+_ENGINE_LOG_CHUNK_BYTES = 256 * 1024
 RAM_GROW_FAULT_RE = re.compile(r"RAM_GROW_FAULT\s+stage=([^\s]+)\s+code=(-?\d+)")
 ENGINE_LOG_LINE_RE = re.compile(r"^\[server\]\s+engine log:\s+(.+?)\s*$")
 ENGINE_EXITED_86_RE = re.compile(r"the engine exited \(code 86\)")
@@ -328,6 +330,7 @@ class ManagedProcess:
                 self.proc = subprocess.Popen(
                     cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, encoding="utf-8", errors="replace",
+                    start_new_session=True,
                 )
             self._start_readers()
         except BaseException:
@@ -444,25 +447,59 @@ class ManagedProcess:
                                 with open(path + ".1", "rb") as old:
                                     prior = os.fstat(old.fileno())
                                     if (prior.st_dev, prior.st_ino) == self._log_identity:
-                                        self._scan_tail(old, offset, prior.st_size)
+                                        old_off = offset
+                                        while old_off < prior.st_size and self._log_fault is None:
+                                            next_off = self._scan_tail(old, old_off, prior.st_size, final=True)
+                                            if next_off <= old_off:
+                                                break
+                                            old_off = next_off
                             except OSError:
                                 pass
                         offset = 0
                     self._log_identity = identity
-                    self._engine_log_start = offset
-                    self._scan_tail(fp, offset, stat.st_size)
+                    self._engine_log_start = self._scan_tail(fp, offset, stat.st_size)
             except OSError:
                 pass
             return self._log_fault
 
-    def _scan_tail(self, stream: Any, offset: int, size: int) -> None:
+    def _scan_tail(self, stream: Any, offset: int, size: int, *, final: bool = False) -> int:
+        """Scan up to 256 KiB from `offset`, advancing the cursor to the last complete line."""
         if size <= offset:
-            return
-        stream.seek(max(offset, size - 8192))
-        for line in stream.read(size - stream.tell()).decode("utf-8", "replace").splitlines():
-            fault = parse_ram_grow_fault(line)
-            if fault:
-                self._log_fault = self._fault_info = fault
+            return offset
+        to_read = min(size - offset, _ENGINE_LOG_CHUNK_BYTES)
+        stream.seek(offset)
+        raw = stream.read(to_read)
+        if not raw:
+            return offset
+        if final:
+            complete = raw
+            tail = b""
+            new_offset = offset + len(raw)
+        else:
+            last_nl = raw.rfind(b"\n")
+            if last_nl != -1:
+                complete = raw[: last_nl + 1]
+                tail = raw[last_nl + 1 :]
+                new_offset = offset + last_nl + 1
+            elif len(raw) >= _ENGINE_LOG_CHUNK_BYTES:
+                complete = raw
+                tail = b""
+                new_offset = offset + len(raw)
+            else:
+                complete = b""
+                tail = raw
+                new_offset = offset
+        if complete:
+            for line in complete.decode("utf-8", "replace").splitlines():
+                fault = parse_ram_grow_fault(line)
+                if fault:
+                    self._log_fault = self._fault_info = fault
+        if self._log_fault is None and tail:
+            for line in tail.decode("utf-8", "replace").splitlines():
+                fault = parse_ram_grow_fault(line)
+                if fault:
+                    self._log_fault = self._fault_info = fault
+        return new_offset
 
     def detect_output_fault(self) -> tuple[bool, RamGrowFaultInfo | None]:
         """A forwarded line supplies context. Only a server exit report confirms the code."""
@@ -490,18 +527,62 @@ class ManagedProcess:
             t.join(timeout=rem)
 
     def terminate_tree(self, grace_s: float = 3.0) -> int | None:
-        """Terminate child, then close the Job Object to kill the entire tree."""
+        """Attempt graceful shutdown first, then force-terminate the entire process tree."""
         if self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
-            try:
-                self.proc.wait(timeout=grace_s)
-            except subprocess.TimeoutExpired:
-                pass
+            if sys.platform == "win32":
+                if grace_s > 0:
+                    ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+                    sent_graceful = False
+                    if ctrl_break is not None:
+                        try:
+                            os.kill(self.pid, ctrl_break)
+                            sent_graceful = True
+                        except OSError:
+                            pass
+                    if sent_graceful:
+                        try:
+                            self.proc.wait(timeout=min(grace_s, 3.0))
+                        except subprocess.TimeoutExpired:
+                            pass
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        self.proc.wait(timeout=min(max(grace_s, 0.5), 2.0))
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                if grace_s > 0:
+                    killpg = getattr(os, "killpg", None)
+                    if killpg is not None:
+                        try:
+                            killpg(self.pid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            try:
+                                self.proc.terminate()
+                            except OSError:
+                                pass
+                    else:
+                        try:
+                            self.proc.terminate()
+                        except OSError:
+                            pass
+                    try:
+                        self.proc.wait(timeout=grace_s)
+                    except subprocess.TimeoutExpired:
+                        pass
         if self._job is not None:
             self._job.close()
+        elif sys.platform != "win32":
+            killpg = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if killpg is not None and sigkill is not None:
+                try:
+                    killpg(self.pid, sigkill)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
         if self.proc.poll() is None:
             try:
                 self.proc.kill()
@@ -518,7 +599,10 @@ class ManagedProcess:
         if self._job is not None:
             self._job.close()
         if self.proc.poll() is None:
-            self.proc.wait(timeout=2.0)
+            try:
+                self.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
         self._join_readers(timeout=1.0)
 
 

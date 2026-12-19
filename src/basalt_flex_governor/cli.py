@@ -5,9 +5,11 @@ import argparse
 import os
 import re
 import secrets
-import threading
-from contextlib import ExitStack
 import sys
+import tempfile
+import threading
+import urllib.parse
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Sequence, TextIO
 
@@ -22,6 +24,35 @@ from basalt_flex_governor.sensors import HostSensorProbe
 
 _DEFAULT_URL = "http://127.0.0.1:8080"
 _READY_URL_RE = re.compile(r"^\[server\]\s+ready\s+(https?://[^\s/]+)/v1(?:\s|$)")
+
+
+class _ChildKeyFileReadError(OSError):
+    """Raised when reading a user-provided child `--api-key-file` fails."""
+
+
+def _same_loopback_origin(a: str, b: str) -> bool:
+    """Compare two URLs as equivalent loopback origins (treating localhost and 127.0.0.1 as equal)."""
+    try:
+        pa = urllib.parse.urlsplit(validate_base_url(a))
+        pb = urllib.parse.urlsplit(validate_base_url(b))
+    except ValueError:
+        return False
+    if pa.scheme != pb.scheme:
+        return False
+    ha, hb = pa.hostname, pb.hostname
+    if ha not in ("127.0.0.1", "::1", "localhost") or hb not in ("127.0.0.1", "::1", "localhost"):
+        return False
+    default_port = 443 if pa.scheme == "https" else 80
+    if (pa.port or default_port) != (pb.port or default_port):
+        return False
+    return ha == hb or {ha, hb} == {"localhost", "127.0.0.1"}
+
+
+def _sanitize_error_text(text: str, secret: str | None) -> str:
+    """Redact managed secret and collapse whitespace for concise error messages."""
+    cleaned = text.replace(secret, "***") if secret else text
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    return cleaned[:240]
 
 
 def detect_loopback_url_from_line(line: str) -> str | None:
@@ -121,15 +152,27 @@ def write_restricted_key_file(path: str | Path, key: str) -> Path:
     return target
 
 
-def resolve_run_auth(
+def _create_temp_key_file(key: str) -> Path:
+    """Create a fresh restricted-DACL temporary key file under the system temp directory."""
+    temp_dir = Path(tempfile.gettempdir())
+    for _ in range(16):
+        candidate = temp_dir / f"basalt-flex-gov-{secrets.token_hex(8)}.key"
+        try:
+            return write_restricted_key_file(candidate, key)
+        except FileExistsError:
+            continue
+    raise OSError("failed to allocate unique temporary API key file")
+
+
+def _resolve_run_auth(
     *,
     child_cmd: Sequence[str],
     cli_api_key: str | None,
     auto_api_key: bool,
     write_key_file: str | None,
     env: dict[str, str] | None = None,
-) -> tuple[list[str], str | None, list[str]]:
-    """Resolve `run` mode authentication policy without silently breaking unauthenticated clients."""
+) -> tuple[list[str], str | None, list[str], Path | None]:
+    """Resolve `run` mode authentication, returning (cmd, api_key, notes, managed_key_file)."""
     env_map = os.environ if env is None else env
     cmd = list(child_cmd)
     child_key = extract_child_flag(cmd, "--api-key")
@@ -143,11 +186,14 @@ def resolve_run_auth(
     if child_file is not None:
         if not child_file or child_key is not None or cli_api_key is not None or env_key or auto_api_key or write_key_file:
             raise ValueError("child --api-key-file conflicts with another authentication option")
-        with Path(child_file).open(encoding="utf-8") as fp:
-            file_key = fp.readline().strip()
+        try:
+            with Path(child_file).open(encoding="utf-8") as fp:
+                file_key = fp.readline().strip()
+        except OSError as exc:
+            raise _ChildKeyFileReadError(f"{type(exc).__name__}: {exc}") from exc
         if not file_key:
             raise ValueError("empty API key file")
-        return cmd, file_key, ["[governor] using child API key file"]
+        return cmd, file_key, ["[governor] using child API key file"], None
     if any(k is not None and not k.strip() for k in (child_key, cli_api_key)):
         raise ValueError("empty API key")
     if auto_api_key:
@@ -159,15 +205,16 @@ def resolve_run_auth(
             cmd.extend(["--api-key-file", str(written)])
             notes.append(
                 f"[governor] auto-generated API key ({mask_secret(generated)}) passed to child "
-                f"and saved to {written}"
+                f"via --api-key-file {written} (removed on exit)"
             )
         else:
-            cmd.append("--api-key=" + generated)
+            written = _create_temp_key_file(generated)
+            cmd.extend(["--api-key-file", str(written)])
             notes.append(
                 f"[governor] auto-generated API key ({mask_secret(generated)}) passed to child "
-                "(use --write-key-file to export it for external clients)"
+                "via temporary restricted --api-key-file (use --write-key-file to export it for external clients)"
             )
-        return cmd, generated, notes
+        return cmd, generated, notes, written
 
     if write_key_file:
         raise ValueError("--write-key-file requires --auto-api-key")
@@ -177,30 +224,54 @@ def resolve_run_auth(
 
     if child_key:
         notes.append(f"[governor] using --api-key from child command ({mask_secret(child_key)}); full controls enabled")
-        return cmd, child_key, notes
+        return cmd, child_key, notes, None
 
     if cli_api_key:
-        cmd.extend(["--api-key", cli_api_key])
+        written = _create_temp_key_file(cli_api_key)
+        cmd.extend(["--api-key-file", str(written)])
         notes.append(
-            f"[governor] forwarding governor --api-key ({mask_secret(cli_api_key)}) to child command; "
-            "full controls enabled"
+            f"[governor] forwarding governor --api-key ({mask_secret(cli_api_key)}) to child via "
+            "temporary restricted --api-key-file; full controls enabled"
         )
-        return cmd, cli_api_key, notes
+        return cmd, cli_api_key, notes, written
 
     if env_key:
-        cmd.extend(["--api-key", env_key])
+        written = _create_temp_key_file(env_key)
+        cmd.extend(["--api-key-file", str(written)])
         notes.append(
-            f"[governor] forwarding BASALT_API_KEY ({mask_secret(env_key)}) to child command; "
-            "full controls enabled"
+            f"[governor] forwarding BASALT_API_KEY ({mask_secret(env_key)}) to child via "
+            "temporary restricted --api-key-file; full controls enabled"
         )
-        return cmd, env_key, notes
+        return cmd, env_key, notes, written
 
     # Unauthenticated mode: never inject a hidden key; disable POST /v1/ram/grow automatically.
     notes.append(
         "[governor] warning: --api-key is not set; POST /v1/ram/grow (mid-decode RAM grow) is disabled. "
         "Operating with idle RAM grow, mid-decode RAM_MID shrink, and VRAM controls only."
     )
-    return cmd, None, notes
+    return cmd, None, notes, None
+
+
+def resolve_run_auth(
+    *,
+    child_cmd: Sequence[str],
+    cli_api_key: str | None,
+    auto_api_key: bool,
+    write_key_file: str | None,
+    env: dict[str, str] | None = None,
+    cleanup_stack: ExitStack | None = None,
+) -> tuple[list[str], str | None, list[str]]:
+    """Resolve `run` mode authentication policy without exposing plaintext keys in child argv."""
+    cmd, key, notes, managed_key_file = _resolve_run_auth(
+        child_cmd=child_cmd,
+        cli_api_key=cli_api_key,
+        auto_api_key=auto_api_key,
+        write_key_file=write_key_file,
+        env=env,
+    )
+    if cleanup_stack is not None and managed_key_file is not None:
+        cleanup_stack.callback(managed_key_file.unlink, missing_ok=True)
+    return cmd, key, notes
 
 
 def _add_common_policy_args(parser: argparse.ArgumentParser) -> None:
@@ -326,39 +397,48 @@ def main(
             stdout=out,
         )
 
-    if args.command == "run":
-        if not child_cmd:
-            err.write("[governor] error: `run` requires a child command after `--` (e.g. run -- basalt.exe serve ...)\n")
-            err.flush()
-            return 2
-        try:
-            final_cmd, api_key, notes = resolve_run_auth(
-                child_cmd=child_cmd,
-                cli_api_key=args.api_key,
-                auto_api_key=args.auto_api_key,
-                write_key_file=args.write_key_file,
-            )
-        except ValueError as exc:
-            err.write(f"[governor] authentication configuration error: {exc}\n")
-            err.flush()
-            return 2
-        except OSError as exc:
-            err.write(f"[governor] failed to write restricted API key file: {exc}\n")
-            err.flush()
-            return 1
-
-        for line in notes:
-            err.write(line + "\n")
-        err.flush()
-
-    else:
-        api_key = args.api_key or (os.environ.get("BASALT_API_KEY") or "").strip() or None
-        base_url = args.url
-        if not api_key:
-            err.write("[governor] warning: no API key, POST /v1/ram/grow disabled.\n")
-
+    api_key: str | None = None
     try:
         with ExitStack() as stack:
+            if args.command == "run":
+                if not child_cmd:
+                    err.write(
+                        "[governor] error: `run` requires a child command after `--` "
+                        "(e.g. run -- basalt.exe serve ...)\n"
+                    )
+                    err.flush()
+                    return 2
+                try:
+                    final_cmd, api_key, notes, managed_key_file = _resolve_run_auth(
+                        child_cmd=child_cmd,
+                        cli_api_key=args.api_key,
+                        auto_api_key=args.auto_api_key,
+                        write_key_file=args.write_key_file,
+                    )
+                    if managed_key_file is not None:
+                        stack.callback(managed_key_file.unlink, missing_ok=True)
+                except ValueError as exc:
+                    err.write(f"[governor] authentication configuration error: {exc}\n")
+                    err.flush()
+                    return 2
+                except _ChildKeyFileReadError as exc:
+                    err.write(f"[governor] failed to read child --api-key-file: {exc}\n")
+                    err.flush()
+                    return 1
+                except OSError as exc:
+                    err.write(f"[governor] failed to write restricted API key file: {exc}\n")
+                    err.flush()
+                    return 1
+
+                for line in notes:
+                    err.write(line + "\n")
+                err.flush()
+            else:
+                api_key = args.api_key or (os.environ.get("BASALT_API_KEY") or "").strip() or None
+                base_url = args.url
+                if not api_key:
+                    err.write("[governor] warning: no API key, POST /v1/ram/grow disabled.\n")
+
             client = BasaltClient(base_url, api_key=api_key, timeout_s=config.http_timeout_s,
                                   grow_timeout_s=config.grow_http_timeout_s)
             child = watcher = None
@@ -367,7 +447,7 @@ def main(
 
                 def on_line(line: str) -> None:
                     detected = detect_loopback_url_from_line(line)
-                    if detected and (args.url is None or detected == args.url):
+                    if detected and (args.url is None or _same_loopback_origin(detected, args.url)):
                         if client.adopt_base_url_once(detected):
                             ready.set()
 
@@ -385,5 +465,8 @@ def main(
                 pid_watcher=watcher, stderr=err,
             ).run()
     except (OSError, ValueError) as exc:
-        err.write(f"[governor] startup or I/O error: {type(exc).__name__}\n")
+        detail = _sanitize_error_text(str(exc), api_key)
+        msg = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+        err.write(f"[governor] startup or I/O error: {msg}\n")
+        err.flush()
         return 1
