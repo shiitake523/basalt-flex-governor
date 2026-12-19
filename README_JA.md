@@ -92,9 +92,33 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 ## 制約事項（v0.1）
 
 - 主対象は Windows 11 x64（Win32 `GlobalMemoryStatusEx` および Job Object）です。
+- **起動タイムアウト（`startup_timeout_s`、既定 `120 s`・上限 `600 s`）**：`run` モードでは初回の `engine_ready`（`loaded: true, loading: false`）へ到達するまで待機し、超過すると子プロセスツリーを安全終了します。`/v1/status` が `loading: true` を返している間はタイムアウトを自動延長するため、大型モデルやコールド SSD でのロード途中で打ち切られることはありません。一方、`--lazy` や `--no-autoload` 付き起動（リクエストや `/load` まで `loaded: false, loading: false` のまま待機する構成）は無人 `run` モードではタイムアウト対象となるため、手動・遅延ロード構成では `attach` モードを使用してください。
 - P1 / P3 は直接 NVML のみを使用します。`machine.gpu` は診断用のキャッシュです。ホスト計測は既定 100 ms、status は取得開始から既定 1,000 ms（`status_fresh_ms`）を超えると無効です。
 - P3 専用ワーカーは最大1本です。サーバー側の待機上限は120秒で、クライアントの `grow_http_timeout_s` は既定35秒です。応答待ちの間も P0 を評価します。不明な結果はエンジン変更または予約ゼロとチケットの一致を確認するまで保留します。ID 不明時に限り、予約ゼロ、ID の進展なし、対象エポック終了、送信から35秒以上がそろえば解除します。
 - `run` は直接の子の終了コード86、サーバーの `the engine exited (code 86)`、当該ログ世代の新しい `RAM_GROW_FAULT` を根拠に86を報告します。`child_exit` 単独では未確定です。出力もログもない配下エンジンの終了理由を HTTP だけで確定することはできません。`attach` は監視対象を終了させません。
+
+## 実機結合検証サマリー（Milestone 2）
+
+Windows 11 x64、Intel Core i7-14700、NVIDIA GeForce RTX 5070（VRAM 12 GiB、既定 250 W TDP、ドライバ `610.88`）、RAM 32 GiB 環境にて、`basalt-flex`（`qwen4exp`、エンジン `8aaba3402`、`bin/basalt.exe` SHA-256 `44b5e7847d78311c075939e5f3d9e0fb12cc62183d28a70046eb0d8adc40e783`）および `Qwen4-35B-A3B-Uncensored-NVFP4`（DFlash2 `spec=8`、`ctx=65536` INT8 KV、`vram-reserve-mib=1536`、`--max-running 1`）で実機検証を実施しました。
+
+- **起動終了連動・認証・読取専用結合（Phase 2-A）**：
+  - `--auto-api-key --write-key-file` により現ユーザー SID 限定・継承無効の保護 DACL ファイルを作成し、`--api-key-file` 経由で子プロセスへ連携（コマンドライン・コンソール・JSONL への生キー露出 `0`）。
+  - `18.07 s` で `[server] ready` 捕捉および `engine_ready` 記録（`mid_decode_grow_spec: true`, `grow_widths_mib: [64]`）。稼働中 `doctor` は終了コード `0`・全項目 `true`。
+  - `--dry-run` は P2/P3 計 38 件の `dry_run_action` を記録しつつ、`ram.commands_sent == 0`・`ram.last_grow == null`（変更 POST 送信 0）を確認。
+  - 監督停止時に Windows Job Object 経由で Python サーバーおよび孫 C++ エンジン双方を `0.01 s` で完全終了（残留プロセス `0`）。`attach` モードでは監督停止後もサーバー生存、サーバー停止時に監督が `1.29 s`（exit `0`）で自動終了。
+- **実機オート伸縮サイクル（Phase 2-B、`--resident-budget-gib 0.5`、`max_ram_budget_mib=4096`）**：
+  - **P3 単独（`--no-idle-grow`）**：推論中の `/v1/ram/grow` が 3 回連続 `applied`（全回 `64 MiB` Mode B、開始停止 `2.92–8.00 ms`・publish 停止 `4.48–9.72 ms`、`ram_resident_mib` `1,593 -> 1,781 MiB`、`ram_dynamic_mib` `0 -> 187 MiB`、15 s 間隔・60 s I/O 予算厳守、CUDA エラー `0`・意図外 Graph 再 capture `0`・誤 exit 86 `0`）。
+  - **P2 アイドル拡張**：アイドル中に `/v1/ram` が 3 回連続成功（`ram_resident_mib` `1,593 -> 3,125 MiB`、`ram_dynamic_mib` `0 -> 1,532 MiB`、`ram_ssd_experts` `6,437 -> 5,531`）。
+- **監督なし vs 監督あり（P3 のみ）比較（Phase 2-C、`--resident-budget-gib 0.25`、思考プロンプト 5 問、`seed=42`、`max_tokens=4096`、破棄ウォームアップ 1 問、`--no-idle-grow`）**：
+
+| 条件 | `ram_resident`（開始->終了） | P3 適用（`+MiB`） | P3 停止時間（`start / pub`） | Decode 平均 / 加重 | 総 Wall（5 問） | Expert Hit | RAM Swap / SSD ミス | エラー |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: |
+| 監督なし（`A1`） | `1,337 -> 1,337 MiB` | `0 (+0)` | — | `216.04` / `212.47 tok/s` | `94.94 s` | `86.37%` | `6.77%` / `93.23%` | `0` |
+| 監督あり P3（`B`） | `1,337 -> 1,463 MiB`* | `2 (+128)` | `56.43 / 28.53 ms`, `2.41 / 3.82 ms` | `217.56` / `210.61 tok/s` | `95.42 s` | `86.90%` | `9.18%` / `90.82%` | `0` |
+
+*\*1 回目の `+64 MiB` は破棄ウォームアップ中（`1,337 -> 1,400 MiB`）、2 回目は Q4 中（`1,400 -> 1,463 MiB`）に適用。後続の 2 問ドリフト確認（`A2`）でセッション劣化なしを確認。*
+
+- **率直な評価**：推論中 P3 自動拡張により、エラー 0 のまま SSD ミス比率は `-2.41 pt` 低下し、同時に OS ファイルキャッシュ増加時の RAM 安全床（`7,042 MiB`）および OS トリム沈静ゲートも意図どおりブレーキとして動作しました。一方、約 95 秒・5 問の短尺計測（全 SSD Expert 約 6,586 個のうち `+128 MiB` 拡張）では全体スループット（トークン加重 `-0.9%`・総 Wall `+0.5%`）に有意差はありませんでした。スループット面で明確な効果を得るには、より長時間のセッション（拡張回数の積み上げ）または P2 アイドル拡張との併用が必要です。
 
 ## ライセンス
 

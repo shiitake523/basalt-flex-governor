@@ -114,7 +114,7 @@ class TestBasaltClient(unittest.TestCase):
         for bad in (
             "http://0.0.0.0:8080",
             "http://127.0.0.2:8080",
-            "http://192.168.1.5:8080",
+            "http://192.0.2.5:8080",
             "http://localhost.evil.example:8080",
             "http://example.com:8080",
             "ftp://127.0.0.1:8080",
@@ -225,7 +225,7 @@ class TestBasaltClient(unittest.TestCase):
 
     def test_adopt_base_url_once_is_single_shot_and_loopback_only(self) -> None:
         client = BasaltClient("http://127.0.0.1:8080")
-        self.assertFalse(client.adopt_base_url_once("http://192.168.1.5:18080"))
+        self.assertFalse(client.adopt_base_url_once("http://192.0.2.5:18080"))
         self.assertEqual(client.base_url, "http://127.0.0.1:8080")
         self.assertTrue(client.adopt_base_url_once("http://127.0.0.1:18080/"))
         self.assertEqual(client.base_url, "http://127.0.0.1:18080")

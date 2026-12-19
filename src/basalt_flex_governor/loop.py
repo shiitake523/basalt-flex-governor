@@ -170,8 +170,12 @@ class GovernorLoop:
             self._child_handled = True
         return EXIT_CODE_RAM_GROW_FAULT
 
-    def _check_startup_timeout(self, now: float) -> int | None:
+    def _check_startup_timeout(self, now: float, *, loading: bool = False) -> int | None:
         if self.mode != "run" or self._engine_ready_emitted:
+            return None
+        if loading:
+            # Defer startup timeout while the engine actively reports loading=True.
+            self._loop_started_at = now
             return None
         if self._loop_started_at is None:
             self._loop_started_at = now
@@ -390,7 +394,7 @@ class GovernorLoop:
                 mid_decode_grow_spec=ram.get("mid_decode_grow_spec"),
                 grow_widths_mib=ram.get("grow_widths_mib"),
             )
-        timeout_rc = self._check_startup_timeout(self._clock())
+        timeout_rc = self._check_startup_timeout(self._clock(), loading=status.get("loading") is True)
         if timeout_rc is not None:
             return timeout_rc
 

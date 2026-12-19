@@ -424,3 +424,56 @@ class LoopSafety(unittest.TestCase):
             raw = path.read_text()
             self.assertNotIn("demo-secret", raw)
             self.assertEqual(json.loads(raw)["nested"]["error"], ["Bearer ***"])
+
+    def test_loading_true_defers_startup_timeout_until_loading_stops(self):
+        now_box = [100.0]
+
+        def clock():
+            return now_box[0]
+
+        cfg = GovernorConfig(startup_timeout_s=5.0)
+        child = ManagedProcess([sys.executable, "-B", "-c", "import time; time.sleep(30)"], forward_output=False)
+        self.addCleanup(child.terminate_tree)
+        child.ready.set()
+
+        status = _make_status(in_flight=0)
+        status["loaded"] = False
+        status["loading"] = True
+        client = Mock(is_loopback=True)
+        client.base_url = "http://127.0.0.1:18080"
+        client.get_status.side_effect = lambda: replace(_resp(200, status), started_at=now_box[0])
+        probe = Mock()
+        probe.sample.side_effect = lambda **kwargs: _make_host(now_box[0])
+        err_buf = io.StringIO()
+
+        loop = GovernorLoop(
+            config=cfg,
+            client=client,
+            policy=PolicyEngine(cfg),
+            probe=probe,
+            logger=self.log,
+            mode="run",
+            child_process=child,
+            clock=clock,
+            auth_enabled=True,
+            stderr=err_buf,
+        )
+
+        # Still actively loading well past startup_timeout_s (5.0s) -> must NOT terminate.
+        self.assertIsNone(loop.step_once())
+        now_box[0] = 120.0
+        self.assertIsNone(loop.step_once())
+        now_box[0] = 250.0
+        self.assertIsNone(loop.step_once())
+        self.assertIsNone(child.poll())
+
+        # Once loading stops while still unloaded (e.g. --lazy / failed load), timeout starts from that point.
+        status["loading"] = False
+        now_box[0] = 254.0
+        self.assertIsNone(loop.step_once())
+        self.assertIsNone(child.poll())
+
+        now_box[0] = 255.1
+        self.assertEqual(loop.step_once(), 1)
+        self.assertIsNotNone(child.poll())
+        self.assertIn("did not become ready within 5.0s", err_buf.getvalue())

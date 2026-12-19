@@ -392,7 +392,7 @@ class TestE2EMock(unittest.TestCase):
         )
         self.assertIsNone(detect_loopback_url_from_line("[server] listening on http://127.0.0.1:9999/"))
         self.assertIsNone(detect_loopback_url_from_line("random log mentioning http://127.0.0.1:9999"))
-        self.assertIsNone(detect_loopback_url_from_line("[server] ready  http://192.168.1.5:18080/v1"))
+        self.assertIsNone(detect_loopback_url_from_line("[server] ready  http://192.0.2.5:18080/v1"))
 
         # BASALT_API_KEY forwarded explicitly
         cmd_env, key_env, notes_env = resolve_run_auth(
