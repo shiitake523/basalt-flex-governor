@@ -1,0 +1,198 @@
+"""Real Windows Job Object, PID watcher, and exit code 86 diagnostic tests."""
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from basalt_flex_governor.client import BasaltClient
+from basalt_flex_governor.config import GovernorConfig
+from basalt_flex_governor.loop import GovernorLoop, JsonlLogger
+from basalt_flex_governor.policy import PolicyEngine
+from basalt_flex_governor.process_win import (
+    EXIT_CODE_RAM_GROW_FAULT,
+    ManagedProcess,
+    PidWatcher,
+    format_exit_86_diagnostic,
+    parse_ram_grow_fault,
+)
+from basalt_flex_governor.sensors import HostSample, HostSensorProbe
+
+
+class _DummyMem:
+    def read(self):
+        return (16000.0, 32768.0, 20000.0, 40960.0, time.monotonic())
+
+
+class _DummyNvml:
+    available = False
+    load_error = "stub"
+
+    def read(self):
+        return None
+
+    def close(self) -> None:
+        pass
+
+
+class TestProcessWin(unittest.TestCase):
+    def test_parse_ram_grow_fault_and_diagnostic_format(self) -> None:
+        parsed = parse_ram_grow_fault("2026-01-01 RAM_GROW_FAULT stage=post_publish code=12\n")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.stage, "post_publish")
+        self.assertEqual(parsed.code, 12)
+        self.assertIsNone(parse_ram_grow_fault("normal engine log line"))
+
+        sample = HostSample(
+            ram_free_mib=12000.0,
+            ram_total_mib=32768.0,
+            commit_free_mib=15000.0,
+            commit_limit_mib=40960.0,
+            vram_free_mib=3000.0,
+            vram_total_mib=12288.0,
+            vram_source="nvml",
+            ram_started_at=10.0,
+            vram_started_at=10.0,
+        )
+        text = format_exit_86_diagnostic(
+            exit_code=86,
+            fault_info=parsed,
+            last_grow_ticket={"engine_id": "99.1", "request_epoch": 3, "slot_epoch": 4, "delta_mib": 64},
+            last_host_sample=sample,
+        )
+        self.assertIn("exit code 86", text)
+        self.assertIn("stage=post_publish code=12", text)
+        self.assertIn("engine_id=99.1", text)
+        self.assertIn("NOT auto-restart", text)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only Job Object tree termination test")
+    def test_real_windows_job_object_kills_grandchild_on_close(self) -> None:
+        # Child spawns a long-sleeping grandchild and prints its PID on stdout.
+        child_script = (
+            "import subprocess, sys, time; "
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(f'GRANDCHILD_PID={gc.pid}', flush=True); "
+            "time.sleep(60)"
+        )
+        grandchild_pid_holder: list[int] = []
+        ready_evt = threading.Event()
+
+        def on_stdout(line: str) -> None:
+            if line.startswith("GRANDCHILD_PID="):
+                grandchild_pid_holder.append(int(line.split("=", 1)[1].strip()))
+                ready_evt.set()
+
+        managed = ManagedProcess(
+            [sys.executable, "-c", child_script],
+            on_stdout_line=on_stdout,
+            forward_output=False,
+        )
+        gc_watcher: PidWatcher | None = None
+        try:
+            self.assertTrue(ready_evt.wait(timeout=10.0), "grandchild PID was not reported in time")
+            gc_pid = grandchild_pid_holder[0]
+            gc_watcher = PidWatcher(gc_pid)
+            self.assertTrue(gc_watcher.is_alive())
+
+            # Closing/terminating ManagedProcess closes the Job Object (KILL_ON_JOB_CLOSE),
+            # which must terminate both child and grandchild with zero leftovers.
+            managed.terminate_tree(grace_s=0.5)
+
+            deadline = time.monotonic() + 5.0
+            while gc_watcher.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(gc_watcher.is_alive(), f"grandchild PID {gc_pid} survived Job Object close")
+            self.assertIsNotNone(managed.poll())
+        finally:
+            if gc_watcher is not None:
+                if gc_watcher.is_alive():
+                    subprocess.run(
+                        ["taskkill", "/PID", str(gc_watcher.pid), "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                gc_watcher.close()
+            managed.terminate_tree(grace_s=0.2)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only PID watcher test")
+    def test_pid_watcher_monitors_exit_without_killing_target(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            watcher = PidWatcher(proc.pid)
+            self.assertTrue(watcher.is_alive())
+            self.assertIsNone(watcher.exit_code())
+            # Closing the watcher must NOT terminate the target process.
+            watcher.close()
+            time.sleep(0.1)
+            self.assertIsNone(proc.poll())
+
+            # Re-attach and verify exit code propagation once the target terminates.
+            with PidWatcher(proc.pid) as watcher2:
+                proc.terminate()
+                proc.wait(timeout=5.0)
+                deadline = time.monotonic() + 3.0
+                while watcher2.is_alive() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(watcher2.is_alive())
+                self.assertIsNotNone(watcher2.exit_code())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+    def test_exit_code_86_diagnostic_and_propagation_in_loop(self) -> None:
+        fault_script = (
+            "import sys, time; "
+            "time.sleep(0.1); "
+            "sys.stderr.write('RAM_GROW_FAULT stage=dma_sync code=42\\n'); "
+            "sys.stderr.flush(); "
+            "sys.exit(86)"
+        )
+        managed = ManagedProcess([sys.executable, "-c", fault_script], forward_output=False)
+        stderr_buf = io.StringIO()
+        cfg = GovernorConfig(interval_s=0.05)
+        policy = PolicyEngine(cfg)
+        policy.last_grow_ticket = {"engine_id": "42.1", "request_epoch": 5, "slot_epoch": 6, "delta_mib": 64}
+        probe = HostSensorProbe(memory_reader=_DummyMem(), nvml_reader=_DummyNvml())
+        client = BasaltClient("http://127.0.0.1:1", timeout_s=0.2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "fault86.jsonl"
+            with JsonlLogger(log_path) as logger:
+                loop = GovernorLoop(
+                    config=cfg,
+                    client=client,
+                    probe=probe,
+                    policy=policy,
+                    logger=logger,
+                    mode="run",
+                    auth_enabled=True,
+                    child_process=managed,
+                    stderr=stderr_buf,
+                )
+                rc = loop.run(install_signals=False)
+
+            self.assertEqual(rc, EXIT_CODE_RAM_GROW_FAULT)
+            diag = stderr_buf.getvalue()
+            self.assertIn("RAM_GROW_FAULT", diag)
+            self.assertIn("stage=dma_sync code=42", diag)
+            self.assertIn("engine_id=42.1", diag)
+
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            fault_events = [e for e in events if e["event"] == "ram_grow_fault_86"]
+            self.assertEqual(len(fault_events), 1)
+            self.assertEqual(fault_events[0]["fault_stage"], "dma_sync")
+            self.assertEqual(fault_events[0]["fault_code"], 42)
+            self.assertFalse(fault_events[0]["auto_restart"])
+
+
+if __name__ == "__main__":
+    unittest.main()
