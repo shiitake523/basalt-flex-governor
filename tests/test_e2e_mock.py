@@ -78,6 +78,8 @@ class _StatefulMockBasalt:
         self.loading = False
         self.last_grow: dict[str, Any] | None = None
         self.in_flight = 0
+        self.grow_delay = 0.0
+        self.grow_started = threading.Event()
         self.ram_resident = 2048
         self.ram_fixed = 512
         self.ram_ssd_experts = 10
@@ -158,9 +160,11 @@ class _StatefulMockBasalt:
                     self._send(200, {"status": "ok", "resident_budget_mib": outer.ram_resident})
                     return
                 if self.path == "/v1/ram/grow":
+                    outer.grow_started.set()
+                    time.sleep(outer.grow_delay)
                     delta = int(body["delta_mib"])
                     outer.ram_resident += delta
-                    self._send(200, {"status": "applied", "delta_mib": delta, "added_bytes": delta << 20})
+                    self._send(200, {**body, "id": 1, "status": "applied", "delta_mib": delta, "added_bytes": delta << 20})
                     return
                 self._send(404, {"error": {"message": "not found"}})
 
@@ -211,6 +215,7 @@ class TestE2EMock(unittest.TestCase):
                     # Switch to decoding (in_flight=1) -> P3 mid-decode grow (spec=8 => +64 MiB => 2624)
                     mock.in_flight = 1
                     loop.step_once()
+                    loop._worker.join(2)
                     self.assertEqual(mock.ram_resident, 2624)
 
                     # Simulate severe RAM pressure for 2 consecutive ticks -> P0 mid_decode shrink
@@ -300,7 +305,9 @@ class TestE2EMock(unittest.TestCase):
             mock.close()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only run/attach subprocess lifecycle tests")
-    def test_e2e_run_and_attach_process_lifecycle_coupling(self) -> None:
+    @unittest_mock.patch.dict("os.environ", {"BASALT_API_KEY": ""})
+    @unittest_mock.patch("basalt_flex_governor.sensors.NvmlReader", return_value=_NvmlAdapter(_MutableSensors()))
+    def test_e2e_run_and_attach_process_lifecycle_coupling(self, _nvml) -> None:
         # 1. `run` mode: child exits with code 3 -> governor propagates exit code 3 cleanly
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "run.jsonl"
@@ -412,6 +419,8 @@ class TestE2EMock(unittest.TestCase):
             )
             assert key_auto is not None
             self.assertGreaterEqual(len(key_auto), 24)
+            self.assertNotIn(key_auto, cmd_auto)
+            self.assertIn("--api-key-file", cmd_auto)
             self.assertEqual(kf.read_text(encoding="utf-8").strip(), key_auto)
             self.assertFalse(any(key_auto in n for n in notes_auto))
 
@@ -466,6 +475,7 @@ class TestE2EMock(unittest.TestCase):
                     self.assertIsNotNone(child.engine_log_info[0])
                     self.assertGreater(child.engine_log_info[1], 0)
 
+                    child.ready.set()
                     err_buf = io.StringIO()
                     jsonl_path = Path(tmp) / "two_stage.jsonl"
                     with JsonlLogger(jsonl_path) as logger:
@@ -505,7 +515,7 @@ class TestE2EMock(unittest.TestCase):
                     self.assertEqual(fault_evts[0]["fault_stage"], "publish")
                     self.assertEqual(fault_evts[0]["fault_code"], 5)
 
-                    # Attach mode: detects child_exit -> exits 86 WITHOUT killing the watched target
+                    # Attach mode: unconfirmed child_exit must never kill the watched target
                     if sys.platform == "win32":
                         ext_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
                         try:
@@ -524,8 +534,8 @@ class TestE2EMock(unittest.TestCase):
                                         stderr=err_attach,
                                     )
                                     rc_att = attach_loop.step_once()
-                                    self.assertEqual(rc_att, EXIT_CODE_RAM_GROW_FAULT)
-                                    self.assertIn("RAM_GROW_FAULT", err_attach.getvalue())
+                                    self.assertIsNone(rc_att)
+                                    self.assertNotIn("RAM_GROW_FAULT", err_attach.getvalue())
                             # Attached target must still be alive
                             self.assertIsNone(ext_proc.poll())
                         finally:
@@ -539,16 +549,6 @@ class TestE2EMock(unittest.TestCase):
 
     def test_g04_write_restricted_key_file_fail_closed_and_real_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Mock icacls failure -> file MUST be unlinked and OSError raised
-            fail_path = Path(tmp) / "fail.key"
-            fake_proc = subprocess.CompletedProcess(args=["icacls"], returncode=5, stdout="", stderr="access denied")
-            with unittest_mock.patch("basalt_flex_governor.cli.subprocess.run", return_value=fake_proc):
-                if sys.platform == "win32":
-                    with self.assertRaises(OSError):
-                        write_restricted_key_file(fail_path, "top-secret-key")
-                    self.assertFalse(fail_path.exists())
-
-            # 2. Real Windows write succeeds and writes the key after ACL lock
             ok_path = Path(tmp) / "ok.key"
             written = write_restricted_key_file(ok_path, "valid-generated-secret")
             self.assertEqual(written, ok_path)

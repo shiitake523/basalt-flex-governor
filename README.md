@@ -12,8 +12,8 @@ External, fail-closed RAM/VRAM elastic scaling governor for [`basalt-flex`](http
 
 1. **Requires zero engine modifications**: talks strictly to the public HTTP API (`/v1/status`, `/v1/ram`, `/v1/ram/grow`, `/v1/vram`).
 2. **Couples process lifecycles cleanly**: wraps `basalt.exe serve ...` in a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), or attaches to an existing server PID in `attach` mode.
-3. **Operates fail-closed with hysteresis**: invalid or stale host sensor readings (`> 100 ms`), non-loopback targets, or `503 unknown` growth replies immediately halt expansion; emergency memory shrinking (P0) always takes highest priority.
-4. **Has zero third-party dependencies**: runs on Python 3.12+ standard library and Win32/NVML `ctypes` only.
+3. **Prioritizes emergency shrink (P0)**. The loopback restriction applies only to P3. P1 and P3 require direct NVML measurements.
+4. **No third-party Python runtime packages**. Uses Python 3.12+ standard library and Win32 / NVML. Builds and editable installs require `setuptools>=77.0.0`.
 
 ## Installation
 
@@ -34,7 +34,7 @@ python -m basalt_flex_governor --help
 
 ### 1. `run` (Recommended)
 
-Launches `basalt.exe serve ...` inside a Windows Job Object. Closing the governor terminates the child process tree cleanly; if the child exits, the governor exits immediately and propagates its exit code (including dedicated diagnostics for exit code `86` / `RAM_GROW_FAULT`).
+The child starts suspended and resumes after assignment to a Windows Job Object. Closing the governor terminates processes in the job. The governor propagates the direct child’s exit code. HTTP waits for a loopback `[server] ready` line from the child. An explicit `--url` must match that origin.
 
 ```powershell
 $env:BASALT_API_KEY = "your-local-secret"
@@ -55,7 +55,7 @@ basalt-flex-governor attach --url http://127.0.0.1:8080 --pid 12345 --dry-run
 
 ### 3. `doctor`
 
-Read-only diagnostics for Win32 `GlobalMemoryStatusEx`, NVML (`nvml.dll`), loopback checks, and `GET /v1/status` capability discovery. Never sends mutating POST requests. Returns exit code `0` on pass, `1` if a requirement is missing.
+Reports HTTP reachability, engine loading, host RAM, direct NVML and P3 capability separately. Sends no POSTs. A normal pass requires working RAM measurements, successful HTTP and a loaded engine. `--skip-http` checks only the host.
 
 ```powershell
 basalt-flex-governor doctor --url http://127.0.0.1:8080
@@ -72,10 +72,10 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 
 ## Authentication Policy (`--api-key`)
 
-In `basalt-flex`, enabling `--api-key` unlocks `POST /v1/ram/grow` while requiring Bearer authentication on all endpoints. To avoid silently breaking unauthenticated local clients:
+The server requires authentication on control endpoints when a key is configured. A child `--api-key-file` cannot be combined with another key source.
 
 1. **Explicit key (`--api-key` in child command, governor `--api-key`, or `BASALT_API_KEY`)**: full control enabled (idle grow, mid-decode `RAM_MID` shrink, mid-decode `/v1/ram/grow`, and optional VRAM guard).
-2. **`--auto-api-key` (opt-in)**: generates a random key (`secrets.token_urlsafe(24)`), passes it to the child, masks it in console output, and optionally writes it to a user-restricted file via `--write-key-file <path>`.
+2. **`--auto-api-key`** requires other key sources to be unset. With `--write-key-file <path>`, the governor creates a new user-only file and passes its path via `--api-key-file`. Existing files are rejected. Without a file, the key appears in the child command line.
 3. **No key configured**: launches the child without authentication, logs a clear warning, and automatically disables `POST /v1/ram/grow` while keeping idle RAM grow, mid-decode `RAM_MID` shrink, and VRAM guard available.
 
 ## Control Priority & Safety Constraints
@@ -92,8 +92,9 @@ Evaluated strictly top-to-bottom on a single control loop (`interval_s = 0.5` de
 ## Known Limitations (v0.1)
 
 - Primary target is Windows 11 x64 (Win32 `GlobalMemoryStatusEx` and Job Objects).
-- `nvml.dll` is optional; if unavailable, VRAM reads fall back to `/v1/status` `machine.gpu`, or fail-closed if absent.
-- On engine exit code `86` (`RAM_GROW_FAULT`), the governor emits a diagnostic report and exits with code `86` without auto-restarting.
+- P1 and P3 use only direct NVML. Cached `machine.gpu` is diagnostic. Default age limits are 100 ms for host measurements and 1,000 ms from the start of status retrieval (`status_fresh_ms`).
+- One P3 worker allows P0 evaluation during the server’s wait of up to 120 seconds. The client defaults to `grow_http_timeout_s=35`. An unknown result blocks growth until the engine changes or a matching terminal ticket has zero reservation. With no expected ID, expiry requires zero reservation, no ID advance, an ended epoch and at least 35 seconds since submission.
+- `run` reports 86 on direct child exit 86, server output `the engine exited (code 86)`, or a new `RAM_GROW_FAULT` in the tracked log generation. A lone `child_exit` is unconfirmed. HTTP alone cannot establish a silent nested engine’s exit code. `attach` never terminates its target.
 
 ## License
 

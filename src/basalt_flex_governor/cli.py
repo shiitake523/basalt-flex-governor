@@ -5,13 +5,14 @@ import argparse
 import os
 import re
 import secrets
-import subprocess
+import threading
+from contextlib import ExitStack
 import sys
 from pathlib import Path
 from typing import Any, Sequence, TextIO
 
 from basalt_flex_governor import __version__
-from basalt_flex_governor.client import BasaltClient, is_loopback_url
+from basalt_flex_governor.client import BasaltClient, is_loopback_url, validate_base_url
 from basalt_flex_governor.config import GovernorConfig, load_config_with_keys
 from basalt_flex_governor.doctor import run_doctor
 from basalt_flex_governor.loop import GovernorLoop, JsonlLogger
@@ -20,7 +21,7 @@ from basalt_flex_governor.process_win import ManagedProcess, PidWatcher
 from basalt_flex_governor.sensors import HostSensorProbe
 
 _DEFAULT_URL = "http://127.0.0.1:8080"
-_READY_URL_RE = re.compile(r"\[server\]\s+ready\s+(https?://[^\s/]+)(?:/|\s|$)")
+_READY_URL_RE = re.compile(r"^\[server\]\s+ready\s+(https?://[^\s/]+)/v1(?:\s|$)")
 
 
 def detect_loopback_url_from_line(line: str) -> str | None:
@@ -72,16 +73,20 @@ def extract_child_flag(cmd: Sequence[str], flag: str) -> str | None:
 
 def resolve_url_from_child_cmd(cmd: Sequence[str], explicit_url: str | None = None) -> str:
     """Derive the local HTTP base URL from `--url` or the child command's `--host` / `--port`."""
-    if explicit_url:
-        return explicit_url.rstrip("/")
+    if explicit_url is not None:
+        return validate_base_url(explicit_url)
     host = extract_child_flag(cmd, "--host") or "127.0.0.1"
-    port_raw = extract_child_flag(cmd, "--port") or "8080"
+    port_raw = extract_child_flag(cmd, "--port")
+    if port_raw is None:
+        if "--port" in cmd:
+            raise ValueError("missing child port")
+        port_raw = "8080"
     try:
         port = int(port_raw)
         if not 1 <= port <= 65535:
-            port = 8080
-    except ValueError:
-        port = 8080
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("invalid child port") from exc
 
     h = host.strip().strip("[]")
     if h in ("0.0.0.0", ""):
@@ -98,36 +103,21 @@ def write_restricted_key_file(path: str | Path, key: str) -> Path:
     """Create a user-restricted key file fail-closed: lock ACL before writing the secret."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.close(fd)
-
-    try:
-        if sys.platform == "win32":
-            username = (os.environ.get("USERNAME") or "").strip()
-            if not username:
-                raise OSError("cannot restrict key file ACL: USERNAME environment variable is not set")
-            domain = (os.environ.get("USERDOMAIN") or "").strip()
-            account = f"{domain}\\{username}" if domain else username
-            res = subprocess.run(
-                ["icacls", str(target), "/inheritance:r", "/grant:r", f"{account}:(R,W)"],
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout or "").strip()
-                raise OSError(f"icacls failed (exit {res.returncode}) while locking key file: {detail}")
-        else:
-            os.chmod(target, 0o600)
-
-        target.write_text(key + "\n", encoding="utf-8", newline="\n")
-    except Exception:
+    data = (key + "\n").encode("utf-8")
+    if sys.platform == "win32":
+        from basalt_flex_governor.win_native import create_key
+        create_key(target, data)
+    else:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
+            try:
+                if os.write(fd, data) != len(data):
+                    raise OSError("short key write")
+            finally:
+                os.close(fd)
+        except BaseException:
             target.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            raise
     return target
 
 
@@ -146,18 +136,33 @@ def resolve_run_auth(
     env_key = (env_map.get("BASALT_API_KEY") or "").strip() or None
     notes: list[str] = []
 
+    child_file = extract_child_flag(cmd, "--api-key-file")
+    for flag in ("--api-key", "--api-key-file"):
+        if sum(arg.split("=", 1)[0] == flag for arg in cmd) > 1 or (cmd and cmd[-1] == flag):
+            raise ValueError("duplicate or incomplete child authentication option")
+    if child_file is not None:
+        if not child_file or child_key is not None or cli_api_key is not None or env_key or auto_api_key or write_key_file:
+            raise ValueError("child --api-key-file conflicts with another authentication option")
+        with Path(child_file).open(encoding="utf-8") as fp:
+            file_key = fp.readline().strip()
+        if not file_key:
+            raise ValueError("empty API key file")
+        return cmd, file_key, ["[governor] using child API key file"]
+    if any(k is not None and not k.strip() for k in (child_key, cli_api_key)):
+        raise ValueError("empty API key")
     if auto_api_key:
-        if cli_api_key or child_key:
+        if cli_api_key or child_key or env_key:
             raise ValueError("--auto-api-key cannot be combined with --api-key")
         generated = secrets.token_urlsafe(24)
-        cmd.extend(["--api-key", generated])
         if write_key_file:
             written = write_restricted_key_file(write_key_file, generated)
+            cmd.extend(["--api-key-file", str(written)])
             notes.append(
                 f"[governor] auto-generated API key ({mask_secret(generated)}) passed to child "
                 f"and saved to {written}"
             )
         else:
+            cmd.append("--api-key=" + generated)
             notes.append(
                 f"[governor] auto-generated API key ({mask_secret(generated)}) passed to child "
                 "(use --write-key-file to export it for external clients)"
@@ -299,6 +304,12 @@ def main(
 
     try:
         config = _load_effective_config(args, child_cmd=child_cmd)
+        if args.command != "run" and child_cmd:
+            raise ValueError("only run accepts child arguments")
+        if args.url is not None:
+            args.url = validate_base_url(args.url)
+        if args.command == "run":
+            base_url = validate_base_url(resolve_url_from_child_cmd(child_cmd, explicit_url=args.url))
     except ValueError as exc:
         err.write(f"[governor] configuration error: {exc}\n")
         err.flush()
@@ -340,90 +351,39 @@ def main(
             err.write(line + "\n")
         err.flush()
 
-        base_url = resolve_url_from_child_cmd(final_cmd, explicit_url=args.url)
-        client = BasaltClient(
-            base_url,
-            api_key=api_key,
-            timeout_s=config.http_timeout_s,
-            grow_timeout_s=config.grow_http_timeout_s,
-        )
-
-        def _maybe_adopt_url(line: str) -> None:
-            if args.url is not None:
-                return
-            detected = detect_loopback_url_from_line(line)
-            if detected:
-                client.adopt_base_url_once(detected)
-
-        try:
-            child = ManagedProcess(final_cmd, on_stdout_line=_maybe_adopt_url, on_stderr_line=_maybe_adopt_url)
-        except OSError as exc:
-            err.write(f"[governor] failed to launch child process: {exc}\n")
-            err.flush()
-            return 1
-
-        probe = HostSensorProbe(gpu_index=config.gpu_index)
-        policy = PolicyEngine(config)
-        try:
-            with JsonlLogger(args.log_jsonl) as logger:
-                loop = GovernorLoop(
-                    config=config,
-                    client=client,
-                    probe=probe,
-                    policy=policy,
-                    logger=logger,
-                    mode="run",
-                    auth_enabled=bool(api_key),
-                    child_process=child,
-                    stderr=err,
-                )
-                return loop.run()
-        finally:
-            probe.close()
-
-    if args.command == "attach":
+    else:
         api_key = args.api_key or (os.environ.get("BASALT_API_KEY") or "").strip() or None
+        base_url = args.url
         if not api_key:
-            err.write(
-                "[governor] warning: --api-key is not set; POST /v1/ram/grow (mid-decode RAM grow) is disabled. "
-                "Operating with idle RAM grow, mid-decode RAM_MID shrink, and VRAM controls only.\n"
-            )
-            err.flush()
+            err.write("[governor] warning: no API key, POST /v1/ram/grow disabled.\n")
 
-        watcher: PidWatcher | None = None
-        if args.pid is not None:
-            try:
-                watcher = PidWatcher(args.pid)
-            except (OSError, ValueError) as exc:
-                err.write(f"[governor] failed to attach to PID {args.pid}: {exc}\n")
-                err.flush()
-                return 1
+    try:
+        with ExitStack() as stack:
+            client = BasaltClient(base_url, api_key=api_key, timeout_s=config.http_timeout_s,
+                                  grow_timeout_s=config.grow_http_timeout_s)
+            child = watcher = None
+            if args.command == "run":
+                ready = threading.Event()
 
-        probe = HostSensorProbe(gpu_index=config.gpu_index)
-        client = BasaltClient(
-            args.url,
-            api_key=api_key,
-            timeout_s=config.http_timeout_s,
-            grow_timeout_s=config.grow_http_timeout_s,
-        )
-        policy = PolicyEngine(config)
-        try:
-            with JsonlLogger(args.log_jsonl) as logger:
-                loop = GovernorLoop(
-                    config=config,
-                    client=client,
-                    probe=probe,
-                    policy=policy,
-                    logger=logger,
-                    mode="attach",
-                    auth_enabled=bool(api_key),
-                    pid_watcher=watcher,
-                    stderr=err,
-                )
-                return loop.run()
-        finally:
-            if watcher is not None:
-                watcher.close()
-            probe.close()
+                def on_line(line: str) -> None:
+                    detected = detect_loopback_url_from_line(line)
+                    if detected and (args.url is None or detected == args.url):
+                        if client.adopt_base_url_once(detected):
+                            ready.set()
 
-    return 2
+                child = ManagedProcess(final_cmd, on_stdout_line=on_line, on_stderr_line=on_line,
+                                       secret=api_key, ready=ready)
+                stack.callback(child.terminate_tree)
+            elif args.pid is not None:
+                watcher = stack.enter_context(PidWatcher(args.pid))
+            probe = HostSensorProbe(gpu_index=config.gpu_index)
+            stack.callback(probe.close)
+            logger = stack.enter_context(JsonlLogger(args.log_jsonl, secret=api_key))
+            return GovernorLoop(
+                config=config, client=client, probe=probe, policy=PolicyEngine(config), logger=logger,
+                mode=args.command, auth_enabled=bool(api_key), child_process=child,
+                pid_watcher=watcher, stderr=err,
+            ).run()
+    except (OSError, ValueError) as exc:
+        err.write(f"[governor] startup or I/O error: {type(exc).__name__}\n")
+        return 1

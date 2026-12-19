@@ -170,6 +170,18 @@ class TestBasaltClient(unittest.TestCase):
         r3 = client.post_vram(reserve_mib=2048, engine_id="1.1", evict="auto", margin_mib=512)
         self.assertEqual(r3.status_code, 202)
         self.assertEqual(r3.data["status"], "pending")  # type: ignore[index]
+        bodies = [row[2] for row in self.mock.recorded]
+        self.assertEqual(bodies, [
+            {"resident_budget_mib": 1536, "mid_decode": True, "step_mib": 512, "engine_id": "1.1"},
+            {"resident_budget_mib": 2560, "if_idle": True, "engine_id": "1.1"},
+            {"reserve_mib": 2048, "engine_id": "1.1", "evict": "auto", "margin_mib": 512},
+        ])
+        self.assertIs(bodies[0]["mid_decode"], True)
+        self.assertIs(bodies[1]["if_idle"], True)
+        for body in bodies:
+            for name, value in body.items():
+                if name.endswith("_mib"):
+                    self.assertIs(type(value), int)
 
     def test_timeout_and_invalid_json_handled_safely(self) -> None:
         self.mock.grow_delay_s = 0.4

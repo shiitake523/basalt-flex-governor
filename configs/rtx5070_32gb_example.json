@@ -1,10 +1,11 @@
 {
   "description": "Balanced Windows profile for a 12 GiB VRAM GPU (e.g. RTX 5070) with 32 GiB system RAM.",
   "interval_s": 0.5,
+  "status_fresh_ms": 1000.0,
   "fresh_ms": 100.0,
   "dry_run": false,
   "http_timeout_s": 5.0,
-  "grow_http_timeout_s": 30.0,
+  "grow_http_timeout_s": 35.0,
   "startup_timeout_s": 120.0,
   "gpu_index": 0,
   "max_ram_budget_mib": 12288,

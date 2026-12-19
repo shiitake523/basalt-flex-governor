@@ -12,8 +12,8 @@ Windows 11 x64 環境で [`basalt-flex`](https://github.com/shiitake523/basalt-f
 
 1. **エンジン本体は無改造**：公開 HTTP API（`/v1/status`, `/v1/ram`, `/v1/ram/grow`, `/v1/vram`）のみを使用します。
 2. **確実な起動・終了連動**：`run` モードでは Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）で子プロセスツリーを結合し、`attach` モードでは既存エンジンの PID 終了を監視します。
-3. **Fail-Closed ＆ ヒステリシス最優先**：センサー取得失敗・鮮度切れ（`> 100 ms`）・非ループバック URL・`503 unknown` 応答時は即座に拡張を停止し、緊急メモリ縮小（P0）を常に最優先します。
-4. **外部パッケージ依存ゼロ**：Python 3.12+ の標準ライブラリおよび Win32 / NVML `ctypes` のみで動作します。
+3. **安全判定**　緊急縮小（P0）を最優先します。非ループバックで禁止する操作は P3 のみです。P1 と P3 は直接 NVML での計測を必要とします。
+4. **実行時の外部 Python パッケージ依存はゼロ**　Python 3.12+ の標準ライブラリと Win32 / NVML を使用します。ビルド・編集可能インストールには `setuptools>=77.0.0` が必要です。
 
 ## インストール
 
@@ -34,7 +34,7 @@ python -m basalt_flex_governor --help
 
 ### 1. `run`（推奨・基本）
 
-`basalt.exe serve ...` を Windows Job Object 配下で起動・監視します。監督を終了すれば配下プロセスツリーも確実に終了し、逆にエンジンが終了すれば監督も終了コードを伝播して即終了します（終了コード `86` / `RAM_GROW_FAULT` 検出時は専用の重大診断を出力します）。
+子を停止状態で生成し、Windows Job Object に登録してから実行します。監督終了時には Job 内のプロセスを終了し、直接の子が終了した場合は終了コードを伝播します。子のループバック `[server] ready` 行を確認するまでは HTTP 通信を行いません。明示した `--url` はこの接続先と一致させてください。
 
 ```powershell
 $env:BASALT_API_KEY = "your-local-secret"
@@ -55,7 +55,7 @@ basalt-flex-governor attach --url http://127.0.0.1:8080 --pid 12345 --dry-run
 
 ### 3. `doctor`
 
-変更 POST を一切送らず、Win32 `GlobalMemoryStatusEx`、NVML（`nvml.dll`）、ループバック判定、`GET /v1/status` の capability を単発診断します。正常時は終了コード `0`、要件不足時は `1` を返します。
+変更 POST は送信しません。HTTP 到達性、エンジンのロード、RAM、直接 NVML、P3 の利用条件を個別に表示します。通常は RAM 計測、HTTP 成功、ロード完了が終了コード 0 の条件です。`--skip-http` はホストのみを診断します。
 
 ```powershell
 basalt-flex-governor doctor --url http://127.0.0.1:8080
@@ -72,10 +72,10 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 
 ## 認証ポリシー（`--api-key`）
 
-`basalt-flex` では `--api-key` を有効化すると `POST /v1/ram/grow` が解禁される一方、全エンドポイントで Bearer 認証が必須になります。無認証前提の既存クライアントを壊さないよう、以下の 3 経路を厳密に分離しています：
+公開版の `--api-key` は制御 API に認証を要求します。子の `--api-key-file` と他のキー指定は併用できません。
 
 1. **明示キー指定（子コマンドの `--api-key`、監督の `--api-key`、または環境変数 `BASALT_API_KEY`）**：全機能（アイドル拡張・推論中 `RAM_MID` 縮小・推論中 `/v1/ram/grow`・任意の VRAM 制御）を有効化します。
-2. **`--auto-api-key`（明示オプトイン）**：`secrets.token_urlsafe(24)` で一時キーを生成して子プロセスへ渡し、コンソールにはマスク表示のみ出力します。必要に応じて `--write-key-file <path>` で現ユーザー限定権限ファイルへ書き出せます。
+2. **`--auto-api-key`** は他のキー指定を解除して使用します。`--write-key-file <path>` を併用すると、現ユーザー専用の新規ファイルを作成し、子には `--api-key-file` でパスを渡します。既存ファイルは拒否します。ファイルを使わない場合は子のコマンドラインにキーが含まれます。
 3. **未指定（無認証起動）**：勝手にキーを注入せず無認証のまま起動し、起動警告を出して `POST /v1/ram/grow` を自動抑止します（アイドル時 RAM 拡張・推論中 `RAM_MID` 縮小・VRAM 制御は利用可能）。
 
 ## 制御優先順位と安全制約
@@ -92,8 +92,9 @@ basalt-flex-governor run --dry-run --log-jsonl .\dryrun.jsonl -- .\bin\basalt.ex
 ## 制約事項（v0.1）
 
 - 主対象は Windows 11 x64（Win32 `GlobalMemoryStatusEx` および Job Object）です。
-- `nvml.dll` は任意です。未導入・取得不可時は `/v1/status` の `machine.gpu` にフォールバックし、それも取得不可の場合は fail-closed で VRAM 依存制御を停止します。
-- エンジン終了コード `86`（`RAM_GROW_FAULT`）検出時は重大診断を出力し、自動再起動を行わず終了コード `86` で終了します。
+- P1 / P3 は直接 NVML のみを使用します。`machine.gpu` は診断用のキャッシュです。ホスト計測は既定 100 ms、status は取得開始から既定 1,000 ms（`status_fresh_ms`）を超えると無効です。
+- P3 専用ワーカーは最大1本です。サーバー側の待機上限は120秒で、クライアントの `grow_http_timeout_s` は既定35秒です。応答待ちの間も P0 を評価します。不明な結果はエンジン変更または予約ゼロとチケットの一致を確認するまで保留します。ID 不明時に限り、予約ゼロ、ID の進展なし、対象エポック終了、送信から35秒以上がそろえば解除します。
+- `run` は直接の子の終了コード86、サーバーの `the engine exited (code 86)`、当該ログ世代の新しい `RAM_GROW_FAULT` を根拠に86を報告します。`child_exit` 単独では未確定です。出力もログもない配下エンジンの終了理由を HTTP だけで確定することはできません。`attach` は監視対象を終了させません。
 
 ## ライセンス
 

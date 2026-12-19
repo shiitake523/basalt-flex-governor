@@ -124,7 +124,7 @@ class TestPolicyEngine(unittest.TestCase):
         self.assertEqual(a2.payload["resident_budget_mib"], 3012)
         self.assertTrue(a2.payload["mid_decode"])
         self.assertEqual(a2.payload["step_mib"], 512)
-        pol.on_action_result(100.5, a2, _resp(200, {"status": "ok"}))
+        pol.on_action_result(100.5, a2, _resp(200, {"status": "ok", "actual_mib": 3012}))
 
         # Immediately after recovery, grow must be suppressed for 60 s cooldown
         st_idle = _make_status(in_flight=0)
@@ -175,7 +175,7 @@ class TestPolicyEngine(unittest.TestCase):
         self.assertEqual(a_ev.priority, "P1")
         self.assertEqual(a_ev.payload["reserve_mib"], 2048)
         self.assertEqual(a_ev.payload["evict"], "auto")
-        pol.on_action_result(11.0, a_ev, _resp(200, {"status": "ok"}))
+        pol.on_action_result(11.0, a_ev, _resp(200, {"status": "ok", "reserve_mib": 2048}))
 
         # While current_vram_reserve_mib > base, RAM grow must be held (vram_regrow_pending)
         a_hold = pol.evaluate(20.0, _make_host(20.0, vram_free=3000.0), st, auth_enabled=True, is_loopback=True)
@@ -186,7 +186,7 @@ class TestPolicyEngine(unittest.TestCase):
         a_reg = pol.evaluate(50.5, _make_host(50.5, vram_free=3000.0), st, auth_enabled=True, is_loopback=True)
         self.assertEqual(a_reg.kind, "vram_regrow")
         self.assertEqual(a_reg.payload["reserve_mib"], 1536)
-        pol.on_action_result(50.5, a_reg, _resp(200, {"status": "ok"}))
+        pol.on_action_result(50.5, a_reg, _resp(200, {"status": "ok", "reserve_mib": 1536}))
 
         # Now RAM grow is allowed again
         a_grow = pol.evaluate(65.0, _make_host(65.0, vram_free=3000.0), st, auth_enabled=True, is_loopback=True)
@@ -208,7 +208,7 @@ class TestPolicyEngine(unittest.TestCase):
             act = pol.evaluate(t, _make_host(t, ram_free=24000.0, commit_free=30000.0), st, auth_enabled=True, is_loopback=True)
             self.assertEqual(act.kind, "ram_mid_grow")
             self.assertEqual(act.payload["delta_mib"], 64)
-            pol.on_action_result(t, act, _resp(200, {"status": "applied", "added_bytes": 60 << 20}))
+            pol.on_action_result(t, act, _resp(200, {**act.payload, "id": 1, "status": "applied", "added_bytes": 60 << 20}))
             t += 20.0
 
         # If engine does not advertise 64 in grow_widths_mib, intersection is empty -> HOLD
@@ -232,7 +232,7 @@ class TestPolicyEngine(unittest.TestCase):
             act = pol.evaluate(t, _make_host(t, ram_free=24000.0, commit_free=30000.0), st, auth_enabled=True, is_loopback=True)
             self.assertEqual(act.kind, "ram_mid_grow")
             self.assertEqual(act.payload["delta_mib"], 64)
-            pol.on_action_result(t, act, _resp(200, {"status": "applied", "added_bytes": 48 << 20}))
+            pol.on_action_result(t, act, _resp(200, {**act.payload, "id": 1, "status": "applied", "added_bytes": 48 << 20}))
             t += 20.0
 
         # 4th grow promotes to 128 MiB (never 256)
@@ -244,7 +244,7 @@ class TestPolicyEngine(unittest.TestCase):
         cfg_no_wide = GovernorConfig(min_grow_interval_s=15.0, wide_width_mib=0, wide_min_streak=1)
         pol2 = PolicyEngine(cfg_no_wide)
         a1 = pol2.evaluate(100.0, _make_host(100.0, ram_free=24000.0, commit_free=30000.0), st, auth_enabled=True, is_loopback=True)
-        pol2.on_action_result(100.0, a1, _resp(200, {"status": "applied", "added_bytes": 60 << 20}))
+        pol2.on_action_result(100.0, a1, _resp(200, {**a1.payload, "id": 1, "status": "applied", "added_bytes": 60 << 20}))
         a2 = pol2.evaluate(120.0, _make_host(120.0, ram_free=24000.0, commit_free=30000.0), st, auth_enabled=True, is_loopback=True)
         self.assertEqual(a2.payload["delta_mib"], 64)
 
@@ -296,7 +296,7 @@ class TestPolicyEngine(unittest.TestCase):
         for t in (100.0, 115.0):
             act = pol.evaluate(t, _make_host(t), st, auth_enabled=True, is_loopback=True)
             self.assertEqual(act.kind, "ram_mid_grow")
-            pol.on_action_result(t, act, _resp(200, {"status": "applied", "added_bytes": 40 << 20}))
+            pol.on_action_result(t, act, _resp(200, {**act.payload, "id": 1, "status": "applied", "added_bytes": 40 << 20}))
 
         # Third at t=130 must be blocked by io_budget_exceeded
         act3 = pol.evaluate(130.0, _make_host(130.0), st, auth_enabled=True, is_loopback=True)
@@ -326,7 +326,7 @@ class TestPolicyEngine(unittest.TestCase):
 
         # Applied resets backoff
         act_ok = pol.evaluate(t, _make_host(t), st, auth_enabled=True, is_loopback=True)
-        pol.on_action_result(t, act_ok, _resp(200, {"status": "applied", "added_bytes": 32 << 20}))
+        pol.on_action_result(t, act_ok, _resp(200, {**act_ok.payload, "id": 1, "status": "applied", "added_bytes": 32 << 20}))
         self.assertEqual(pol.mid_grow_backoff_level, 0)
 
         # 409 unsupported disables P3 for current engine_id only
@@ -363,7 +363,7 @@ class TestPolicyEngine(unittest.TestCase):
             request_epoch=7,
             slot_epoch=9,
             grow_reserved=0,
-            last_grow={"engine_id": "700.1", "request_epoch": 7, "slot_epoch": 9, "delta_mib": 64, "status": "unknown"},
+            last_grow={"id": 1, "engine_id": "700.1", "request_epoch": 7, "slot_epoch": 9, "delta_mib": 64, "status": "unknown"},
         )
         h2 = pol.evaluate(115.0, _make_host(115.0), st_unk, auth_enabled=True, is_loopback=True)
         self.assertEqual(h2.reason, "unknown_grow_lock")
@@ -375,7 +375,7 @@ class TestPolicyEngine(unittest.TestCase):
             request_epoch=7,
             slot_epoch=9,
             grow_reserved=0,
-            last_grow={"engine_id": "700.1", "request_epoch": 7, "slot_epoch": 9, "delta_mib": 64, "status": "applied"},
+            last_grow={"id": 1, "engine_id": "700.1", "request_epoch": 7, "slot_epoch": 9, "delta_mib": 64, "status": "applied"},
         )
         # Recovered at t=120 (records IO and min_grow_interval), next grow allowed after min_grow_interval
         h3 = pol.evaluate(120.0, _make_host(120.0), st_done, auth_enabled=True, is_loopback=True)

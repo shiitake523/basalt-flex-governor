@@ -21,13 +21,14 @@ from basalt_flex_governor.process_win import (
     build_exit_86_event,
     format_exit_86_diagnostic,
 )
-from basalt_flex_governor.sensors import HostSample, HostSensorProbe
+from basalt_flex_governor.sensors import HostSample, HostSensorProbe, _is_fresh
 
 
 class JsonlLogger:
     """Append-only UTF-8 / LF JSONL event writer."""
 
-    def __init__(self, path: str | Path | None, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, path: str | Path | None, *, secret: str | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+        self._secret = secret
         self.path = Path(path) if path is not None else None
         self._clock = clock
         self._fp: TextIO | None = None
@@ -43,9 +44,21 @@ class JsonlLogger:
             **fields,
         }
         if self._fp is not None:
-            self._fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if self._secret:
+                record = self._redact(record)
+            line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+            self._fp.write(line + "\n")
             self._fp.flush()
         return record
+
+    def _redact(self, value: Any) -> Any:
+        if isinstance(value, str) and self._secret:
+            return value.replace(self._secret, "***")
+        if isinstance(value, dict):
+            return {self._redact(k): self._redact(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._redact(v) for v in value]
+        return value
 
     def close(self) -> None:
         if self._fp is not None:
@@ -102,11 +115,18 @@ class GovernorLoop:
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self._clock = clock
         self._stderr = stderr if stderr is not None else sys.stderr
+        if isinstance(client, BasaltClient):
+            client.before_post = self._can_post
 
         self.last_host_sample: HostSample | None = None
         self._engine_ready_emitted = False
         self._loop_started_at: float | None = None
         self._child_handled = False
+        self._worker: threading.Thread | None = None
+        self._outcome: tuple[Action, HttpResponse, HostSample] | None = None
+        self._death_key = None
+        self._dead_engine = None
+        self._was_loaded = False
         self._last_hold_reason: str | None = None
         self._last_hold_at: float = -1e9
 
@@ -127,7 +147,7 @@ class GovernorLoop:
         trigger: str,
     ) -> int:
         if fault is None and self.child_process is not None:
-            fault = self.child_process.check_engine_log_fault()
+            fault = self.child_process.check_engine_log_fault() or self.child_process.fault_info
         payload = build_exit_86_event(
             exit_code=exit_code,
             fault_info=fault,
@@ -141,6 +161,8 @@ class GovernorLoop:
             last_grow_ticket=self.policy.last_grow_ticket,
             last_host_sample=self.last_host_sample,
         )
+        if isinstance(getattr(self.client, "api_key", None), str) and self.client.api_key:
+            msg = msg.replace(self.client.api_key, "***")
         self._stderr.write(msg + "\n")
         self._stderr.flush()
         if self.child_process is not None:
@@ -179,14 +201,37 @@ class GovernorLoop:
         # Give reader threads a brief moment to capture trailing RAM_GROW_FAULT / engine log lines.
         self.child_process.close()
         self._child_handled = True
-        detected_out, fault = self.child_process.detect_output_fault()
-        if fault is None:
-            fault = self.child_process.check_engine_log_fault()
-        if rc == EXIT_CODE_RAM_GROW_FAULT or detected_out or fault is not None:
+        detected_out, fault = self._fault_evidence()
+        if rc == EXIT_CODE_RAM_GROW_FAULT or detected_out:
             return self._trigger_fault_86(exit_code=rc, fault=fault, trigger="child_process_exit")
 
         self.logger.emit("engine_exit", mode=self.mode, pid=self.child_process.pid, exit_code=rc)
         return rc
+
+    def _fault_evidence(self) -> tuple[bool, RamGrowFaultInfo | None]:
+        child = self.child_process
+        if child is None:
+            return False, None
+        deadline = time.monotonic() + 0.5
+        while True:
+            detected, fault = child.detect_output_fault()
+            fault = fault or child.check_engine_log_fault()
+            if detected or fault or child.poll() == EXIT_CODE_RAM_GROW_FAULT:
+                return True, fault
+            if time.monotonic() >= deadline or self.stop_event.wait(0.05):
+                return False, None
+
+    def _death_notice(self, ticket: dict) -> int | None:
+        key = (ticket.get("engine_id"), ticket.get("id"))
+        if key == self._death_key:
+            return None
+        self._death_key = key
+        detected, fault = self._fault_evidence()
+        if detected:
+            return self._trigger_fault_86(exit_code=86, fault=fault, trigger="engine_death")
+        self._dead_engine = ticket.get("engine_id") or self.policy.last_engine_id
+        self.logger.emit("engine_child_exit_unconfirmed", engine_id=self._dead_engine)
+        return None
 
     def _check_process_liveness(self) -> int | None:
         if self.child_process is not None:
@@ -194,6 +239,9 @@ class GovernorLoop:
             if rc is not None:
                 return self._handle_child_exit(rc)
             detected_out, fault = self.child_process.detect_output_fault()
+            if not detected_out and self._engine_ready_emitted:
+                fault = self.child_process.check_engine_log_fault()
+                detected_out = fault is not None
             if detected_out:
                 return self._trigger_fault_86(
                     exit_code=EXIT_CODE_RAM_GROW_FAULT,
@@ -235,6 +283,56 @@ class GovernorLoop:
             )
         raise ValueError(f"unsupported action kind: {action.kind}")
 
+    def _can_post(self) -> bool:
+        return ((self.child_process is None or self.child_process.poll() is None)
+                and (self.pid_watcher is None or self.pid_watcher.is_alive())
+                and not self.stop_event.is_set())
+
+    def _fresh(self, host: HostSample, started: float, action: Action) -> bool:
+        now = self._clock()
+        return (_is_fresh(started, now, self.config.status_fresh_ms)
+                and host.validate(now, self.config.fresh_ms, require_vram=action.priority in ("P1", "P3"))[0])
+
+    def _post_grow(self, action: Action, host: HostSample, started: float) -> None:
+        # Only the main thread owns policy and log state. Publish after the HTTP call.
+        if not self._fresh(host, started, action) or not self._can_post():
+            return
+        try:
+            resp = self._dispatch_action(action)
+        except Exception:
+            resp = HttpResponse(0, None, "", "worker_error", self._clock(), 0)
+        if resp.error != "post_cancelled":
+            self._outcome = action, resp, host
+
+    def _events(self) -> None:
+        while self.policy.events:
+            name, fields = self.policy.events.popleft()
+            self.logger.emit(name, **fields)
+
+    def _record(self, action: Action, resp: HttpResponse, host: HostSample) -> int | None:
+        summary = self.policy.on_action_result(self._clock(), action, resp)
+        self._events()
+        self.logger.emit(_ACTION_EVENT_MAP[action.kind], **summary, reason=action.reason,
+                         payload=action.payload, response=resp.data,
+                         elapsed_ms=round(resp.elapsed_ms, 2), host=host.to_summary())
+        if action.kind == "ram_mid_grow" and resp.data and resp.data.get("reason") == "child_exit":
+            return self._death_notice({**resp.data, **action.payload})
+        return None
+
+    def _collect_grow(self) -> int | None:
+        if self._worker is None or self._worker.is_alive():
+            return None
+        self._worker.join()
+        self._worker = None
+        result, self._outcome = self._outcome, None
+        if result is None:
+            self._emit_hold(self._clock(), "grow_cancelled_before_send")
+        else:
+            if result[0].payload["engine_id"] == self.policy.last_engine_id:
+                return self._record(*result)
+            self.logger.emit("obsolete_grow_result", engine_id=result[0].payload["engine_id"])
+        return None
+
     def step_once(self) -> int | None:
         """Execute one control tick. Returns an integer exit code if the loop should stop."""
         exit_rc = self._check_process_liveness()
@@ -245,8 +343,15 @@ class GovernorLoop:
         if self._loop_started_at is None:
             self._loop_started_at = now
 
+        if self.mode == "run" and (self.child_process is None or not self.child_process.ready.is_set()):
+            self.policy.interrupt_observation()
+            return self._check_startup_timeout(now)
+        rc = self._collect_grow()
+        if rc is not None or self.stop_event.is_set():
+            return rc
         status_resp = self.client.get_status()
-        if not status_resp.ok or status_resp.data is None:
+        if status_resp.status_code != 200 or not status_resp.ok or status_resp.data is None:
+            self.policy.interrupt_observation()
             reason = f"status_unavailable:http_{status_resp.status_code}:{status_resp.error or 'error'}"
             self._emit_hold(now, reason)
             return self._check_startup_timeout(self._clock())
@@ -254,17 +359,26 @@ class GovernorLoop:
         status = status_resp.data
         ram = status.get("ram") if isinstance(status.get("ram"), dict) else {}
 
-        # G-01: two-stage server detection (ram.last_grow.reason == "child_exit")
+        if not _is_fresh(status_resp.started_at, self._clock(), self.config.status_fresh_ms):
+            self.policy.interrupt_observation()
+            self._emit_hold(now, "status_stale")
+            return self._check_startup_timeout(self._clock())
         last_grow = ram.get("last_grow")
+        loaded = status.get("loaded") is True and status.get("loading") is False
         if isinstance(last_grow, dict) and last_grow.get("reason") == "child_exit":
-            fault = self.child_process.check_engine_log_fault() if self.child_process is not None else None
-            return self._trigger_fault_86(
-                exit_code=EXIT_CODE_RAM_GROW_FAULT,
-                fault=fault,
-                trigger="status_last_grow_child_exit",
-            )
-
-        if not self._engine_ready_emitted and status.get("loaded") and not status.get("loading"):
+            rc = self._death_notice({"engine_id": ram.get("engine_id"), **last_grow})
+            if rc is not None:
+                return rc
+        elif self._was_loaded and status.get("loaded") is False:
+            detected, fault = self._fault_evidence()
+            if detected:
+                return self._trigger_fault_86(exit_code=86, fault=fault, trigger="loaded_false")
+        self._was_loaded = loaded
+        if self._dead_engine and self._dead_engine == ram.get("engine_id"):
+            self.policy.interrupt_observation()
+            self._emit_hold(now, "await_engine_change")
+            return self._check_startup_timeout(self._clock())
+        if not self._engine_ready_emitted and loaded and isinstance(ram.get("engine_id"), str) and ram["engine_id"]:
             self._engine_ready_emitted = True
             self.logger.emit(
                 "engine_ready",
@@ -276,16 +390,6 @@ class GovernorLoop:
                 mid_decode_grow_spec=ram.get("mid_decode_grow_spec"),
                 grow_widths_mib=ram.get("grow_widths_mib"),
             )
-        elif self._engine_ready_emitted and status.get("loaded") is False:
-            # Only trigger fault exit if engine.log has a RAM_GROW_FAULT after start_offset.
-            fault = self.child_process.check_engine_log_fault() if self.child_process is not None else None
-            if fault is not None:
-                return self._trigger_fault_86(
-                    exit_code=EXIT_CODE_RAM_GROW_FAULT,
-                    fault=fault,
-                    trigger="loaded_false_engine_log",
-                )
-
         timeout_rc = self._check_startup_timeout(self._clock())
         if timeout_rc is not None:
             return timeout_rc
@@ -294,13 +398,19 @@ class GovernorLoop:
         self.last_host_sample = host
         eval_now = self._clock()
 
+        if not _is_fresh(status_resp.started_at, eval_now, self.config.status_fresh_ms):
+            self.policy.interrupt_observation()
+            self._emit_hold(eval_now, "status_stale")
+            return None
         action = self.policy.evaluate(
             eval_now,
             host,
             status,
             auth_enabled=self.auth_enabled,
             is_loopback=self.client.is_loopback,
+            pending_grow=self._worker is not None,
         )
+        self._events()
 
         if action.kind == "noop":
             self._emit_hold(eval_now, action.reason, action.details)
@@ -320,31 +430,20 @@ class GovernorLoop:
             )
             return None
 
+        if not self._fresh(host, status_resp.started_at, action) or not self._can_post():
+            self.policy.interrupt_observation()
+            self._emit_hold(self._clock(), "cancelled_before_send")
+            return None
+        if action.kind == "ram_mid_grow":
+            self.policy.last_grow_ticket = dict(action.payload)
+            self._worker = threading.Thread(target=self._post_grow, name="gov-grow", daemon=True,
+                                            args=(action, host, status_resp.started_at))
+            self._worker.start()
+            return None
         resp = self._dispatch_action(action)
-        done_now = self._clock()
-        result_summary = self.policy.on_action_result(done_now, action, resp)
-        event_name = _ACTION_EVENT_MAP.get(action.kind, "action_result")
-        self.logger.emit(
-            event_name,
-            **result_summary,
-            reason=action.reason,
-            payload=action.payload,
-            response=resp.data,
-            elapsed_ms=round(resp.elapsed_ms, 2),
-            host=host.to_summary(),
-        )
-        if (
-            action.kind == "ram_mid_grow"
-            and isinstance(resp.data, dict)
-            and resp.data.get("reason") == "child_exit"
-        ):
-            fault = self.child_process.check_engine_log_fault() if self.child_process is not None else None
-            return self._trigger_fault_86(
-                exit_code=EXIT_CODE_RAM_GROW_FAULT,
-                fault=fault,
-                trigger="grow_response_child_exit",
-            )
-        return None
+        if resp.error == "post_cancelled":
+            return None
+        return self._record(action, resp, host)
 
     def _sleep_interruptible(self, duration_s: float) -> None:
         if duration_s <= 0.0:
@@ -402,6 +501,7 @@ class GovernorLoop:
         except KeyboardInterrupt:
             self.stop_event.set()
         finally:
+            self.stop_event.set()
             for sig, handler in prev_handlers.items():
                 try:
                     signal.signal(sig, handler)

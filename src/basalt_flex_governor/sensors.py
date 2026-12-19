@@ -16,6 +16,7 @@ def _is_valid_nonneg_number(value: Any) -> bool:
     return (
         not isinstance(value, bool)
         and isinstance(value, (int, float))
+        and (not isinstance(value, int) or value.bit_length() <= 64)
         and math.isfinite(float(value))
         and float(value) >= 0.0
     )
@@ -209,6 +210,7 @@ class NvmlReader:
                 self.load_error = f"nvmlInit failed (code {rc})"
                 return
             self._initialized = True
+            self._lib = lib
 
             get_handle = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
                 lib, "nvmlDeviceGetHandleByIndex"
@@ -225,12 +227,14 @@ class NvmlReader:
             get_mem.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
             get_mem.restype = ctypes.c_int
 
-            self._lib = lib
             self._dev = dev
             self._get_mem = get_mem
             self.load_error = None
         except (AttributeError, OSError) as exc:
             self.load_error = str(exc)
+        finally:
+            if self._initialized and not self.available:
+                self.close()
 
     def read(self) -> tuple[float, float, float] | None:
         """Return (vram_free_mib, vram_total_mib, started_at) or None on failure."""

@@ -10,7 +10,7 @@ from typing import Any
 # Optional human-readable metadata keys allowed in JSON config files.
 _METADATA_KEYS = frozenset({"description", "notes"})
 
-_ALLOWED_BASE_WIDTHS = (64, 128)
+_ALLOWED_BASE_WIDTHS = (64,)
 _ALLOWED_WIDE_WIDTHS = (0, 128)
 
 
@@ -31,7 +31,10 @@ def _check_int(name: str, value: Any, *, min_value: int, max_value: int) -> int:
 def _check_float(name: str, value: Any, *, min_value: float, max_value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name}: expected finite number, got {type(value).__name__} ({value!r})")
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name}: out of range") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{name}: expected finite number, got {value!r}")
     if fval < min_value or fval > max_value:
@@ -45,10 +48,11 @@ class GovernorConfig:
 
     # Loop, freshness, and transport
     interval_s: float = 0.5
+    status_fresh_ms: float = 1000.0
     fresh_ms: float = 100.0
     dry_run: bool = False
     http_timeout_s: float = 5.0
-    grow_http_timeout_s: float = 30.0
+    grow_http_timeout_s: float = 35.0
     startup_timeout_s: float = 120.0
     gpu_index: int = 0
 
@@ -106,6 +110,7 @@ class GovernorConfig:
         """Fail-closed validation of types, ranges, finiteness, and cross-field invariants."""
         object.__setattr__(self, "interval_s", _check_float("interval_s", self.interval_s, min_value=0.05, max_value=60.0))
         object.__setattr__(self, "fresh_ms", _check_float("fresh_ms", self.fresh_ms, min_value=10.0, max_value=5000.0))
+        _check_float("status_fresh_ms", self.status_fresh_ms, min_value=10, max_value=5000)
         _check_bool("dry_run", self.dry_run)
         object.__setattr__(
             self, "http_timeout_s", _check_float("http_timeout_s", self.http_timeout_s, min_value=0.2, max_value=60.0)
@@ -163,7 +168,7 @@ class GovernorConfig:
         _check_int("mid_grow_width_mib", self.mid_grow_width_mib, min_value=64, max_value=128)
         if self.mid_grow_width_mib not in _ALLOWED_BASE_WIDTHS:
             raise ValueError(
-                f"mid_grow_width_mib: v0.1 allows only {_ALLOWED_BASE_WIDTHS} (256 MiB is sealed), "
+                f"mid_grow_width_mib: initial width must be 64 (256 MiB is sealed), "
                 f"got {self.mid_grow_width_mib}"
             )
         _check_int("wide_width_mib", self.wide_width_mib, min_value=0, max_value=128)
@@ -223,6 +228,12 @@ class GovernorConfig:
                 f"commit_grow_floor_mib ({self.commit_grow_floor_mib}) must be greater than "
                 f"commit_shrink_trigger_mib ({self.commit_shrink_trigger_mib}) to preserve hysteresis"
             )
+        # Lowest possible P3 floors (64 MiB, minimum commit guard).
+        if self.enable_mid_grow and (
+            self.ram_shrink_trigger_mib >= 6144 + 386 + self.mid_grow_extra_margin_mib
+            or self.commit_shrink_trigger_mib >= 1536 + 4096 + 386 + self.mid_grow_extra_margin_mib
+        ):
+            raise ValueError("P0 thresholds violate P3 safety floor hysteresis")
         if self.vram_max_reserve_mib < self.base_vram_reserve_mib:
             raise ValueError(
                 f"vram_max_reserve_mib ({self.vram_max_reserve_mib}) must be >= "

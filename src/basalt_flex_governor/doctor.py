@@ -53,7 +53,7 @@ def run_doctor(
         else:
             resp = http_client.get_status()
             status_started_at = resp.started_at
-            if resp.ok and isinstance(resp.data, dict):
+            if resp.ok and resp.status_code == 200 and isinstance(resp.data, dict):
                 status_data = resp.data
                 ram = status_data.get("ram") if isinstance(status_data.get("ram"), dict) else {}
                 vram = status_data.get("vram") if isinstance(status_data.get("vram"), dict) else {}
@@ -64,22 +64,28 @@ def run_doctor(
                     "status_code": resp.status_code,
                     "elapsed_ms": round(resp.elapsed_ms, 2),
                     "auth_configured": bool(api_key),
-                    "loaded": bool(status_data.get("loaded")),
-                    "loading": bool(status_data.get("loading")),
+                    "loaded": status_data.get("loaded") is True,
+                    "loading": status_data.get("loading") is not False,
                     "engine_id": ram.get("engine_id"),
                     "capabilities": {
-                        "ram_elastic": bool(ram.get("elastic")),
-                        "ram_mid_decode": bool(ram.get("mid_decode")),
-                        "ram_mid_decode_grow": bool(ram.get("mid_decode_grow")),
-                        "ram_mid_decode_grow_spec": bool(ram.get("mid_decode_grow_spec")),
+                        "ram_elastic": ram.get("elastic") is True,
+                        "ram_mid_decode": ram.get("mid_decode") is True,
+                        "ram_mid_decode_grow": ram.get("mid_decode_grow") is True,
+                        "ram_mid_decode_grow_spec": ram.get("mid_decode_grow_spec") is True,
                         "grow_widths_mib": ram.get("grow_widths_mib"),
                         "dxgi_known": ram.get("dxgi_known"),
-                        "vram_elastic": bool(vram.get("elastic")),
-                        "vram_evict": bool(vram.get("evict")),
+                        "vram_elastic": vram.get("elastic") is True,
+                        "vram_evict": vram.get("evict") is True,
                         "mid_grow_usable": bool(
                             api_key
                             and loopback
-                            and (ram.get("mid_decode_grow") or ram.get("mid_decode_grow_spec"))
+                            and config.enable_mid_grow
+                            and ram.get("elastic") is True and ram.get("mid_decode") is True
+                            and isinstance(ram.get("engine_id"), str) and ram["engine_id"]
+                            and status_data.get("asleep") is False and status_data.get("external_sleep") is False
+                            and ((ram.get("mid_decode_grow") is True and ram.get("mid_decode_grow_spec") is False)
+                                 or (ram.get("mid_decode_grow_spec") is True and ram.get("mid_decode_grow") is False))
+                            and isinstance(ram.get("grow_widths_mib"), list) and 64 in ram["grow_widths_mib"]
                         ),
                     },
                 }
@@ -117,11 +123,24 @@ def run_doctor(
             "sample": sample.to_summary(),
         }
 
+        http = checks["http"]
+        loaded = http.get("loaded") is True and http.get("loading") is False
+        direct = vram_ok and sample.vram_source == "nvml"
+        caps = http.get("capabilities", {})
+        usable = bool(loaded and ram_ok and direct and caps.get("mid_grow_usable"))
+        if caps:
+            usable = usable and status_started_at is not None and 0 <= now - status_started_at <= config.status_fresh_ms / 1000
+            caps["mid_grow_usable"] = usable
+        checks.update(http_reachable=None if skip_http else http.get("status_code", 0) > 0,
+                      engine_loaded=loaded, host_ram_ok=ram_ok, nvml_vram_ok=direct, mid_grow_usable=usable)
+        overall_ok = overall_ok and (skip_http or loaded)
         result = {"ok": overall_ok, "checks": checks}
         if json_output:
             out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         else:
             out.write(f"[doctor] overall={'OK' if overall_ok else 'FAIL'}\n")
+            for key in ("http_reachable", "engine_loaded", "host_ram_ok", "nvml_vram_ok", "mid_grow_usable"):
+                out.write(f"[doctor] {key}={checks[key]}\n")
             p = checks["platform"]
             out.write(f"[doctor] platform: {p['system']} {p['release']} / Python {p['python']} (ok={p['ok']})\n")
             s = checks["sensors"]

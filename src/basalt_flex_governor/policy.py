@@ -107,6 +107,11 @@ class Action:
     details: dict[str, Any] = field(default_factory=dict)
 
 
+def _ticket_matches(ticket: dict, expected: dict) -> bool:
+    return all(type(ticket.get(k)) is type(expected[k]) and ticket.get(k) == expected[k]
+               for k in ("engine_id", "request_epoch", "slot_epoch", "delta_mib"))
+
+
 class PolicyEngine:
     """Stateful, deterministic P0..P3 control policy."""
 
@@ -114,6 +119,10 @@ class PolicyEngine:
         self.config = config
         self.last_engine_id: str | None = None
 
+        self.events: deque[tuple[str, dict]] = deque()
+        self.vram_requested_reserve_mib: int | None = None
+        self.vram_backoff_until = 0.0
+        self._vram_failure: str | None = None
         # P0 shrink state
         self.shrink_pressure_ticks: int = 0
         self.shrink_cooldown_until: float = 0.0
@@ -142,7 +151,15 @@ class PolicyEngine:
         self.last_grow_ticket: dict[str, Any] | None = None
 
     def _on_engine_change(self, new_engine_id: str) -> None:
+        # Trim history and emergency cooldown describe the host, not the engine.
         self.last_engine_id = new_engine_id
+        self.last_grow_ticket = None
+        self.last_mid_grow_refused_at = self.last_mid_grow_at = self.last_idle_grow_at = -math.inf
+        self.mid_grow_unsupported_engine_id = None
+        self.io_history.clear()
+        self.vram_requested_reserve_mib = None
+        self.vram_backoff_until = 0.0
+        self._vram_failure = None
         self.unknown_lock = None
         self.mid_grow_backoff_level = 0
         self.mid_grow_backoff_until = 0.0
@@ -157,37 +174,76 @@ class PolicyEngine:
             self.io_history.popleft()
         return sum(delta for _, delta in self.io_history)
 
-    def _maybe_clear_unknown_lock(self, now: float, ram: dict[str, Any], engine_id: str) -> None:
-        if self.unknown_lock is None:
+    def interrupt_observation(self, *, vram_only: bool = False) -> None:
+        if not vram_only:
+            self.shrink_pressure_ticks = 0
+        self.vram_low_ticks = 0
+        self.vram_high_since = None
+
+    def _backoff(self, now: float) -> float:
+        self.wide_applied_streak = 0
+        self.last_mid_grow_refused_at = now
+        delay = min(self.config.backoff_max_s, self.config.backoff_base_s * 2 ** self.mid_grow_backoff_level)
+        self.mid_grow_backoff_level = min(20, self.mid_grow_backoff_level + 1)
+        self.mid_grow_backoff_until = now + delay
+        return delay
+
+    def _maybe_clear_unknown_lock(self, now: float, ram: dict, in_flight: int) -> None:
+        lock = self.unknown_lock
+        if lock is None or _opt_nonneg_int(ram.get("grow_reserved_mib")) != 0 or "last_grow" not in ram:
             return
-        if self.unknown_lock.get("engine_id") != engine_id:
+        last = ram["last_grow"]
+        if last is None:
+            last = {}
+            seq = 0
+        elif isinstance(last, dict) and _opt_pos_int(last.get("id")) is not None:
+            seq = last["id"]
+        else:
+            return
+        expected = lock["expected_id"]
+        previous = lock["prev_ticket_id"]
+        epochs = tuple(_opt_pos_int(ram.get(k)) for k in ("request_epoch", "slot_epoch"))
+        ended = in_flight == 0 or (None not in epochs and epochs != (lock["request_epoch"], lock["slot_epoch"]))
+        if expected is None and seq <= previous and ended and now - lock["sent_at"] >= 35.0:
+            self.events.append(("unknown_expired_cleared", {"prev_ticket_id": previous}))
             self.unknown_lock = None
             return
-        grow_reserved = _opt_nonneg_int(ram.get("grow_reserved_mib"))
-        if grow_reserved != 0:
+        if seq <= previous or (expected is not None and seq != expected) or not _ticket_matches(last, lock):
             return
-        last_grow = ram.get("last_grow")
-        if not isinstance(last_grow, dict):
+        if last.get("status") == "applied":
+            self.io_history.append((now, lock["delta_mib"]))
+            self.last_mid_grow_at = now
+            self.mid_grow_backoff_level = 0
+            self.mid_grow_backoff_until = 0.0
+        elif last.get("status") in ("refused", "stale"):
+            self._backoff(now)
+        else:
             return
-        terminal = last_grow.get("status")
-        if terminal not in ("applied", "refused", "stale"):
-            return
-        if (
-            last_grow.get("engine_id") == self.unknown_lock.get("engine_id")
-            and last_grow.get("request_epoch") == self.unknown_lock.get("request_epoch")
-            and last_grow.get("slot_epoch") == self.unknown_lock.get("slot_epoch")
-            and last_grow.get("delta_mib") == self.unknown_lock.get("delta_mib")
-        ):
-            if terminal == "applied":
-                delta = int(self.unknown_lock["delta_mib"])
-                self.io_history.append((now, delta))
-                self.last_mid_grow_at = now
-                self.mid_grow_backoff_level = 0
-                self.mid_grow_backoff_until = 0.0
-            else:
-                self.last_mid_grow_refused_at = now
-                self.wide_applied_streak = 0
-            self.unknown_lock = None
+        self.unknown_lock = None
+
+    def _vram_error(self, now: float, reason: str) -> None:
+        self.vram_requested_reserve_mib = None
+        self.vram_backoff_until = now + self.config.backoff_base_s
+        self.events.append(("vram_resize_error", {"reason": reason, "retry_at": self.vram_backoff_until}))
+
+    def _sync_vram(self, now: float, info: dict) -> None:
+        pending = info.get("pending")
+        applied = info.get("applied")
+        if isinstance(applied, dict) and "reserve_mib" in applied:
+            value = applied["reserve_mib"]
+            if value is None:
+                value = self.config.base_vram_reserve_mib
+            if _opt_nonneg_int(value) is not None:
+                self.current_vram_reserve_mib = value
+                if pending is None and self.vram_requested_reserve_mib == value:
+                    self.vram_requested_reserve_mib = None
+        # Public status retains the previous error until another resize succeeds.
+        failure = repr((info.get("error"), info.get("partial"))) if info.get("error") or info.get("partial") else None
+        if failure and (failure != self._vram_failure or (pending is None and self.vram_requested_reserve_mib is not None)):
+            self._vram_error(now, "partial" if info.get("partial") else "engine_error")
+        self._vram_failure = failure
+        if pending is None and self.vram_requested_reserve_mib is not None and not failure:
+            self._vram_error(now, "pending_disappeared")
 
     def evaluate(
         self,
@@ -197,39 +253,42 @@ class PolicyEngine:
         *,
         auth_enabled: bool,
         is_loopback: bool,
+        pending_grow: bool = False,
     ) -> Action:
         """Evaluate one tick strictly in priority order: P0 -> P1 -> P2 -> P3."""
+        def invalid(reason: str) -> Action:
+            self.interrupt_observation()
+            return Action("noop", "HOLD", reason=reason)
+
         if not isinstance(status, dict):
-            return Action("noop", "HOLD", reason="invalid_status_payload")
-        if (
-            not status.get("loaded")
-            or status.get("loading")
-            or status.get("asleep")
-            or status.get("external_sleep")
-        ):
-            return Action("noop", "HOLD", reason="engine_not_ready")
-
-        ram = status.get("ram")
-        if not isinstance(ram, dict):
-            return Action("noop", "HOLD", reason="missing_ram_status")
+            return invalid("invalid_status_payload")
+        for key in ("loaded", "loading", "asleep", "external_sleep", "expert_switching"):
+            if type(status.get(key)) is not bool:
+                return invalid("invalid_status_field:" + key)
+        if not status["loaded"] or status["loading"] or status["asleep"] or status["external_sleep"]:
+            return invalid("engine_not_ready")
+        ram, vram_info = status.get("ram"), status.get("vram")
+        if not isinstance(ram, dict) or not isinstance(vram_info, dict):
+            return invalid("missing_memory_status")
         engine_id = ram.get("engine_id")
-        if not isinstance(engine_id, str) or not engine_id:
-            return Action("noop", "HOLD", reason="missing_engine_id")
-
-        if self.last_engine_id != engine_id:
-            self._on_engine_change(engine_id)
-
-        self._maybe_clear_unknown_lock(now, ram, engine_id)
-
-        vram_info = status.get("vram") if isinstance(status.get("vram"), dict) else {}
+        if not isinstance(engine_id, str) or not engine_id or len(engine_id) > 64:
+            return invalid("missing_engine_id")
         in_flight = _get_in_flight(status)
         if in_flight is None:
-            return Action("noop", "HOLD", reason="missing_activity_in_flight")
-
-        # Validate host RAM/commit sensors (fail-closed)
+            return invalid("missing_activity_in_flight")
+        for key in ("ram_resident_mib", "ram_fixed_mib", "ram_dynamic_mib"):
+            if _opt_nonneg_int(ram.get(key)) is None:
+                return invalid("missing_or_invalid_ram_field:" + key)
+        ram_resident, ram_fixed, ram_dynamic = (ram[k] for k in ("ram_resident_mib", "ram_fixed_mib", "ram_dynamic_mib"))
+        if ram_fixed + ram_dynamic > ram_resident:
+            return invalid("inconsistent_ram_bounds")
+        if self.last_engine_id != engine_id:
+            self._on_engine_change(engine_id)
+        self._maybe_clear_unknown_lock(now, ram, in_flight)
+        self._sync_vram(now, vram_info)
         ok_ram, ram_err = host.validate(now, self.config.fresh_ms, require_vram=False)
         if not ok_ram:
-            return Action("noop", "HOLD", reason=f"host_sensor_invalid:{ram_err}")
+            return invalid(f"host_sensor_invalid:{ram_err}")
 
         assert host.ram_free_mib is not None
         assert host.commit_free_mib is not None
@@ -244,21 +303,21 @@ class PolicyEngine:
         self.prev_ram_free_mib = host.ram_free_mib
 
         # ------------------------------------------------------------------ P0: Emergency RAM / Commit Shrink
-        ram_dynamic = _opt_nonneg_int(ram.get("ram_dynamic_mib")) or 0
-        ram_resident = _opt_nonneg_int(ram.get("ram_resident_mib")) or 0
-        ram_fixed = _opt_nonneg_int(ram.get("ram_fixed_mib")) or 0
-
         ram_pressure = host.ram_free_mib < self.config.ram_shrink_trigger_mib
         commit_pressure = host.commit_free_mib < self.config.commit_shrink_trigger_mib
 
+        if in_flight == 0 and (ram.get("pending") is not None or vram_info.get("pending") is not None):
+            return invalid("resize_pending")
         if ram_dynamic > 0 and (ram_pressure or commit_pressure):
             self.shrink_pressure_ticks += 1
         else:
             self.shrink_pressure_ticks = 0
 
+        if self.shrink_pressure_ticks:
+            self.interrupt_observation(vram_only=True)
+            if ram.get("elastic") is not True or (in_flight > 0 and ram.get("mid_decode") is not True):
+                return invalid("p0_shrink_unsupported")
         if self.shrink_pressure_ticks >= self.config.shrink_consecutive_ticks:
-            if not ram.get("elastic"):
-                return Action("noop", "HOLD", reason="p0_ram_not_elastic")
             ram_deficit = max(0.0, self.config.ram_shrink_trigger_mib - host.ram_free_mib)
             commit_deficit = max(0.0, self.config.commit_shrink_trigger_mib - host.commit_free_mib)
             shrink_delta = int(math.ceil(max(ram_deficit, commit_deficit) + self.config.shrink_recovery_margin_mib))
@@ -273,8 +332,6 @@ class PolicyEngine:
                     "in_flight": in_flight,
                 }
                 if in_flight > 0:
-                    if not ram.get("mid_decode"):
-                        return Action("noop", "HOLD", reason="p0_mid_decode_unsupported", details=details)
                     return Action(
                         kind="ram_mid_shrink",
                         priority="P0",
@@ -300,33 +357,79 @@ class PolicyEngine:
                 )
 
         # ------------------------------------------------------------------ P1: Opt-in VRAM Guard
+        if ram_pressure or commit_pressure:
+            self.interrupt_observation(vram_only=True)
+            return Action("noop", "HOLD", reason="p0_pressure_active")
+        if pending_grow or self.unknown_lock is not None:
+            self.interrupt_observation(vram_only=True)
+            return Action("noop", "HOLD", reason="unknown_grow_lock" if self.unknown_lock else "grow_in_progress")
+        for key in ("ram_pending_free_mib", "ram_stranded_mib", "ram_ssd_experts", "grow_reserved_mib"):
+            if _opt_nonneg_int(ram.get(key)) is None:
+                return invalid("missing_or_invalid_ram_field:" + key)
+        for obj, keys in ((ram, ("elastic", "mid_decode", "mid_decode_grow", "mid_decode_grow_spec")),
+                          (vram_info, ("elastic", "evict"))):
+            if any(type(obj.get(k)) is not bool for k in keys):
+                return invalid("invalid_capability")
+            if "pending" not in obj or obj["pending"] is not None:
+                return invalid("ram_pending" if obj is ram else "vram_pending")
+        if status["expert_switching"] or ram["grow_reserved_mib"] != 0:
+            return invalid("expert_switching" if status["expert_switching"] else "grow_reserved_nonzero")
+        if self.vram_requested_reserve_mib is not None or now < self.vram_backoff_until:
+            return invalid("vram_pending_or_backoff")
         vram_regrow_pending = False
         if self.config.enable_vram_guard:
-            vram_regrow_pending = (
-                self.current_vram_reserve_mib > self.config.base_vram_reserve_mib
-                or vram_info.get("pending") is not None
-            )
-            if (
-                vram_info.get("elastic")
-                and vram_info.get("pending") is None
-                and not status.get("expert_switching")
-            ):
-                vram_ok, _ = host.validate(now, self.config.fresh_ms, require_vram=True)
-                if vram_ok and host.vram_free_mib is not None:
-                    evict_mode = "auto" if vram_info.get("evict") else None
-                    evict_margin = self.config.vram_evict_margin_mib if vram_info.get("evict") else None
-                    if host.vram_free_mib < self.config.vram_low_water_mib:
-                        self.vram_low_ticks += 1
-                        self.vram_high_since = None
-                        if (
-                            self.vram_low_ticks >= self.config.vram_low_consecutive_ticks
-                            and self.current_vram_reserve_mib < self.config.vram_max_reserve_mib
-                        ):
-                            next_reserve = min(
-                                self.config.vram_max_reserve_mib,
-                                self.current_vram_reserve_mib + self.config.vram_step_mib,
+            if host.vram_source != "nvml" or not host.validate(now, self.config.fresh_ms, require_vram=True)[0]:
+                return invalid("direct_nvml_required")
+            vram_regrow_pending = self.current_vram_reserve_mib > self.config.base_vram_reserve_mib
+            if not vram_info["elastic"]:
+                self.interrupt_observation(vram_only=True)
+            else:
+                assert host.vram_free_mib is not None
+                evict_mode = "auto" if vram_info["evict"] is True else None
+                evict_margin = self.config.vram_evict_margin_mib if vram_info["evict"] is True else None
+                if host.vram_free_mib < self.config.vram_low_water_mib:
+                    self.vram_low_ticks += 1
+                    self.vram_high_since = None
+                    if (
+                        self.vram_low_ticks >= self.config.vram_low_consecutive_ticks
+                        and self.current_vram_reserve_mib < self.config.vram_max_reserve_mib
+                    ):
+                        next_reserve = min(
+                            self.config.vram_max_reserve_mib,
+                            self.current_vram_reserve_mib + self.config.vram_step_mib,
+                        )
+                        payload: dict[str, Any] = {
+                            "reserve_mib": next_reserve,
+                            "engine_id": engine_id,
+                        }
+                        if evict_mode is not None:
+                            payload["evict"] = evict_mode
+                            payload["margin_mib"] = evict_margin
+                        return Action(
+                            kind="vram_evict",
+                            priority="P1",
+                            payload=payload,
+                            reason="vram_pressure_evict",
+                            details={
+                                "vram_free_mib": round(host.vram_free_mib, 1),
+                                "prev_reserve_mib": self.current_vram_reserve_mib,
+                                "next_reserve_mib": next_reserve,
+                            },
+                        )
+                elif host.vram_free_mib >= self.config.vram_low_water_mib + self.config.vram_regrow_margin_mib:
+                    self.vram_low_ticks = 0
+                    if self.current_vram_reserve_mib > self.config.base_vram_reserve_mib:
+                        if now < max(self.shrink_cooldown_until, self.trim_settle_until):
+                            self.vram_high_since = None
+                            return Action("noop", "HOLD", reason="vram_regrow_cooldown")
+                        if self.vram_high_since is None:
+                            self.vram_high_since = now
+                        elif (now - self.vram_high_since) >= self.config.vram_regrow_hold_s:
+                            next_reserve = max(
+                                self.config.base_vram_reserve_mib,
+                                self.current_vram_reserve_mib - self.config.vram_step_mib,
                             )
-                            payload: dict[str, Any] = {
+                            payload = {
                                 "reserve_mib": next_reserve,
                                 "engine_id": engine_id,
                             }
@@ -334,68 +437,32 @@ class PolicyEngine:
                                 payload["evict"] = evict_mode
                                 payload["margin_mib"] = evict_margin
                             return Action(
-                                kind="vram_evict",
+                                kind="vram_regrow",
                                 priority="P1",
                                 payload=payload,
-                                reason="vram_pressure_evict",
+                                reason="vram_headroom_regrow",
                                 details={
                                     "vram_free_mib": round(host.vram_free_mib, 1),
                                     "prev_reserve_mib": self.current_vram_reserve_mib,
                                     "next_reserve_mib": next_reserve,
                                 },
                             )
-                    elif host.vram_free_mib >= self.config.vram_low_water_mib + self.config.vram_regrow_margin_mib:
-                        self.vram_low_ticks = 0
-                        if self.current_vram_reserve_mib > self.config.base_vram_reserve_mib:
-                            if self.vram_high_since is None:
-                                self.vram_high_since = now
-                            elif (now - self.vram_high_since) >= self.config.vram_regrow_hold_s:
-                                next_reserve = max(
-                                    self.config.base_vram_reserve_mib,
-                                    self.current_vram_reserve_mib - self.config.vram_step_mib,
-                                )
-                                payload = {
-                                    "reserve_mib": next_reserve,
-                                    "engine_id": engine_id,
-                                }
-                                if evict_mode is not None:
-                                    payload["evict"] = evict_mode
-                                    payload["margin_mib"] = evict_margin
-                                return Action(
-                                    kind="vram_regrow",
-                                    priority="P1",
-                                    payload=payload,
-                                    reason="vram_headroom_regrow",
-                                    details={
-                                        "vram_free_mib": round(host.vram_free_mib, 1),
-                                        "prev_reserve_mib": self.current_vram_reserve_mib,
-                                        "next_reserve_mib": next_reserve,
-                                    },
-                                )
-                    else:
-                        self.vram_low_ticks = 0
-                        self.vram_high_since = None
+                else:
+                    self.vram_low_ticks = 0
+                    self.vram_high_since = None
 
         # ------------------------------------------------------------------ Shared Grow Gates (P2 & P3)
         if now < self.shrink_cooldown_until:
             return Action("noop", "HOLD", reason="shrink_cooldown")
         if now < self.trim_settle_until:
             return Action("noop", "HOLD", reason="os_trim_settling")
-        if self.unknown_lock is not None:
-            return Action("noop", "HOLD", reason="unknown_grow_lock")
         if vram_regrow_pending:
             return Action("noop", "HOLD", reason="vram_regrow_pending")
-        if status.get("expert_switching"):
-            return Action("noop", "HOLD", reason="expert_switching")
-        if ram.get("pending") is not None:
-            return Action("noop", "HOLD", reason="ram_pending")
-        if vram_info.get("pending") is not None:
-            return Action("noop", "HOLD", reason="vram_pending")
-        if (_opt_nonneg_int(ram.get("ram_pending_free_mib")) or 0) != 0:
+        if ram["ram_pending_free_mib"] != 0:
             return Action("noop", "HOLD", reason="ram_pending_free_nonzero")
-        if (_opt_nonneg_int(ram.get("ram_stranded_mib")) or 0) != 0:
+        if ram["ram_stranded_mib"] != 0:
             return Action("noop", "HOLD", reason="ram_stranded_nonzero")
-        if (_opt_nonneg_int(ram.get("ram_ssd_experts")) or 0) <= 0:
+        if ram["ram_ssd_experts"] <= 0:
             return Action("noop", "HOLD", reason="no_ssd_experts")
         if ram_resident >= self.config.max_ram_budget_mib:
             return Action("noop", "HOLD", reason="at_max_ram_budget")
@@ -407,7 +474,7 @@ class PolicyEngine:
         if in_flight == 0:
             if not self.config.enable_idle_grow:
                 return Action("noop", "HOLD", reason="idle_grow_disabled")
-            if not ram.get("elastic"):
+            if ram.get("elastic") is not True:
                 return Action("noop", "HOLD", reason="ram_not_elastic")
             if (now - self.last_idle_grow_at) < self.config.idle_grow_interval_s:
                 return Action("noop", "HOLD", reason="idle_grow_interval")
@@ -450,18 +517,22 @@ class PolicyEngine:
         if self.mid_grow_unsupported_engine_id == engine_id:
             return Action("noop", "HOLD", reason="unsupported_for_engine")
 
-        plain_cap = bool(ram.get("mid_decode_grow"))
-        spec_cap = bool(ram.get("mid_decode_grow_spec"))
-        if not (plain_cap or spec_cap):
+        plain_cap = ram["mid_decode_grow"]
+        spec_cap = ram["mid_decode_grow_spec"]
+        if plain_cap == spec_cap or not ram["elastic"] or not ram["mid_decode"]:
             return Action("noop", "HOLD", reason="mid_grow_not_capable")
+        last = ram.get("last_grow")
+        prev_id = 0 if last is None else _opt_pos_int(last.get("id")) if isinstance(last, dict) else None
+        if prev_id is None:
+            return Action("noop", "HOLD", reason="invalid_last_grow")
+        if host.vram_source != "nvml":
+            return Action("noop", "HOLD", reason="direct_nvml_required")
 
         request_epoch = _opt_pos_int(ram.get("request_epoch"))
         slot_epoch = _opt_pos_int(ram.get("slot_epoch"))
-        if request_epoch is None or slot_epoch is None:
+        if request_epoch is None or slot_epoch is None or max(request_epoch, slot_epoch) >= 1 << 64:
             return Action("noop", "HOLD", reason="missing_epoch")
 
-        if (_opt_nonneg_int(ram.get("grow_reserved_mib")) or 0) != 0:
-            return Action("noop", "HOLD", reason="grow_reserved_nonzero")
         if now < self.mid_grow_backoff_until:
             return Action("noop", "HOLD", reason="mid_grow_backoff")
         if (now - self.last_mid_grow_at) < self.config.min_grow_interval_s:
@@ -493,9 +564,7 @@ class PolicyEngine:
             chosen_width = 64
         else:
             want_wide = False
-            if self.config.mid_grow_width_mib == 128 and 128 in allowed_widths:
-                want_wide = True
-            elif (
+            if (
                 self.config.wide_width_mib == 128
                 and 128 in allowed_widths
                 and self.wide_applied_streak >= self.config.wide_min_streak
@@ -514,8 +583,6 @@ class PolicyEngine:
                 chosen_width = 128
             elif 64 in allowed_widths:
                 chosen_width = 64
-            elif 128 in allowed_widths:
-                chosen_width = 128
 
         if chosen_width is None:
             return Action("noop", "HOLD", reason="no_common_grow_width")
@@ -531,25 +598,6 @@ class PolicyEngine:
             delta_mib=chosen_width,
             extra_margin_mib=self.config.mid_grow_extra_margin_mib,
         )
-        # If 128 failed base floor (e.g. mid_grow_width_mib=128), gracefully step down to 64 if allowed.
-        if not ok_floors and chosen_width == 128 and not spec_cap and 64 in allowed_widths:
-            if 64 <= remaining_budget and (used_io + 64) <= self.config.io_budget_mib_per_min:
-                ok_64, reason_64, thresholds_64 = check_mid_grow_floors(
-                    host=host,
-                    dxgi_known=dxgi_known,
-                    dxgi_allowance_mib=dxgi_allowance,
-                    delta_mib=64,
-                    extra_margin_mib=self.config.mid_grow_extra_margin_mib,
-                )
-                if ok_64:
-                    chosen_width = 64
-                    ok_floors = True
-                    floor_reason = None
-                    thresholds = thresholds_64
-                else:
-                    floor_reason = reason_64
-                    thresholds = thresholds_64
-
         if not ok_floors:
             return Action("noop", "HOLD", reason=floor_reason or "floor_failed", details=thresholds)
 
@@ -566,6 +614,7 @@ class PolicyEngine:
             details={
                 **thresholds,
                 "spec_mode": spec_cap,
+                "prev_ticket_id": prev_id,
                 "used_io_60s_mib": used_io,
             },
         )
@@ -582,9 +631,17 @@ class PolicyEngine:
             "error": response.error,
         }
 
-        if action.kind in ("ram_mid_shrink", "ram_idle_shrink"):
+        if action.kind in ("ram_mid_shrink", "ram_idle_shrink", "ram_idle_grow"):
+            confirmed = response.ok and response.status_code == 200 and status_str == "ok" and (
+                _opt_nonneg_int(data.get("actual_mib")) is not None
+                or _opt_nonneg_int(data.get("resident_budget_mib")) == action.payload["resident_budget_mib"]
+            )
+            summary["confirmed"] = confirmed
+            if action.kind == "ram_idle_grow":
+                self.last_idle_grow_at = now
+                return summary
             self.shrink_pressure_ticks = 0
-            if response.status_code in (200, 202):
+            if confirmed or response.status_code in (0, 200, 202, 503, 504):
                 self.shrink_cooldown_until = max(self.shrink_cooldown_until, now + self.config.shrink_cooldown_s)
                 summary["cooldown_until_mono"] = round(self.shrink_cooldown_until, 3)
             return summary
@@ -592,70 +649,54 @@ class PolicyEngine:
         if action.kind in ("vram_evict", "vram_regrow"):
             self.vram_low_ticks = 0
             self.vram_high_since = None
-            if response.status_code in (200, 202) and isinstance(action.payload.get("reserve_mib"), int):
-                self.current_vram_reserve_mib = action.payload["reserve_mib"]
-                summary["current_vram_reserve_mib"] = self.current_vram_reserve_mib
-            return summary
-
-        if action.kind == "ram_idle_grow":
-            self.last_idle_grow_at = now
+            reserve = action.payload["reserve_mib"]
+            matches = _opt_nonneg_int(data.get("reserve_mib")) == reserve
+            if response.ok and matches and response.status_code == 200 and status_str == "ok":
+                self.current_vram_reserve_mib = reserve
+                self.vram_requested_reserve_mib = None
+                summary["current_vram_reserve_mib"] = reserve
+            elif response.ok and matches and response.status_code == 202 and status_str == "pending":
+                self.vram_requested_reserve_mib = reserve
+                summary["requested_reserve_mib"] = reserve
+            else:
+                error = data.get("error")
+                partial = isinstance(error, dict) and error.get("partial") is True
+                self._vram_error(now, "partial" if partial else "invalid_or_failed_resize")
             return summary
 
         if action.kind == "ram_mid_grow":
             self.last_grow_ticket = dict(action.payload)
-            if response.status_code == 200 and status_str == "applied":
+            previous = action.details["prev_ticket_id"]
+            seq = _opt_pos_int(data.get("id"))
+            added = _opt_pos_int(data.get("added_bytes"))
+            if (response.ok and response.status_code == 200 and status_str == "applied"
+                    and seq is not None and seq > previous and _ticket_matches(data, action.payload)
+                    and added is not None and added <= action.payload["delta_mib"] << 20):
                 delta = int(action.payload["delta_mib"])
                 self.last_mid_grow_at = now
                 self.io_history.append((now, delta))
                 self.mid_grow_backoff_level = 0
                 self.mid_grow_backoff_until = 0.0
 
-                added_bytes = data.get("added_bytes")
-                if type(added_bytes) is int and added_bytes > 0:
-                    use_pct = (added_bytes / float(delta << 20)) * 100.0
-                    summary["use_pct"] = round(use_pct, 2)
-                    if use_pct >= self.config.wide_min_use_pct:
-                        self.wide_applied_streak += 1
-                    else:
-                        self.wide_applied_streak = 0
-                else:
-                    self.wide_applied_streak = 0
-                return summary
-
-            # Pre-connection refusal means the request never reached the server: exponential backoff only.
-            if response.status_code == 0 and response.error == "connect_refused":
+                use_pct = added * 100.0 / (delta << 20)
+                summary["use_pct"] = round(use_pct, 2)
+                self.wide_applied_streak = (
+                    self.wide_applied_streak + 1 if use_pct >= self.config.wide_min_use_pct else 0
+                )
+            elif response.status_code == 409 and status_str == "unsupported":
+                self.mid_grow_unsupported_engine_id = action.payload["engine_id"]
                 self.wide_applied_streak = 0
-                self.last_mid_grow_refused_at = now
-                delay = min(self.config.backoff_max_s, self.config.backoff_base_s * (2 ** self.mid_grow_backoff_level))
-                self.mid_grow_backoff_level += 1
-                self.mid_grow_backoff_until = now + delay
-                summary["backoff_s"] = delay
-                return summary
-
-            # 503 unknown, timeout, or post-send transport ambiguity: lock until /v1/status confirms completion.
-            if response.status_code == 503 or status_str == "unknown" or response.error == "timeout" or response.status_code == 0:
+                summary["disabled_for_engine"] = True
+            elif (response.error == "connect_refused" or response.status_code in (400, 401, 403)
+                  or (response.status_code == 409 and status_str in ("busy", "refused", "stale"))):
+                summary["backoff_s"] = self._backoff(now)
+            else:
                 self.unknown_lock = {
                     **action.payload,
-                    "sent_at": now,
-                    "reason": response.error or status_str or f"http_{response.status_code}",
+                    "prev_ticket_id": previous,
+                    "expected_id": seq if response.status_code == 503 else None,
+                    "sent_at": response.started_at if 0 < response.started_at <= now else now,
                 }
                 self.wide_applied_streak = 0
                 summary["unknown_locked"] = True
-                return summary
-
-            if response.status_code == 409 and status_str == "unsupported":
-                self.mid_grow_unsupported_engine_id = str(action.payload["engine_id"])
-                self.wide_applied_streak = 0
-                summary["disabled_for_engine"] = True
-                return summary
-
-            # 409 refused/busy/stale or 403 -> exponential backoff
-            self.wide_applied_streak = 0
-            self.last_mid_grow_refused_at = now
-            delay = min(self.config.backoff_max_s, self.config.backoff_base_s * (2 ** self.mid_grow_backoff_level))
-            self.mid_grow_backoff_level += 1
-            self.mid_grow_backoff_until = now + delay
-            summary["backoff_s"] = delay
-            return summary
-
         return summary

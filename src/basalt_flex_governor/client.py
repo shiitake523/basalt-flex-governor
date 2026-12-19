@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import socket
 import threading
@@ -29,17 +30,33 @@ def _is_connect_refused(exc: BaseException) -> bool:
     return False
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def validate_base_url(url: str) -> str:
+    """Only bare HTTP(S) origins. Reject ambiguous authorities before urllib sees them."""
+    if not isinstance(url, str) or any(ord(c) <= 32 or ord(c) >= 127 or c in "?#@\\" for c in url):
+        raise ValueError("invalid server URL")
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    port = parts.port
+    if not host or parts.scheme not in ("http", "https") or parts.path not in ("", "/") or port == 0:
+        raise ValueError("invalid server origin")
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    if parts.netloc.lower() != authority or "%" in authority:
+        raise ValueError("invalid server authority")
+    return f"{parts.scheme}://{authority}"
+
+
 def is_loopback_url(url: str) -> bool:
-    """Return True strictly for explicit loopback hosts (127.0.0.1, ::1, localhost)."""
     try:
-        parts = urllib.parse.urlsplit(url)
+        return urllib.parse.urlsplit(validate_base_url(url)).hostname in _STRICT_LOOPBACK_HOSTS
     except ValueError:
         return False
-    if parts.scheme not in ("http", "https"):
-        return False
-    if not parts.hostname:
-        return False
-    return parts.hostname.lower() in _STRICT_LOOPBACK_HOSTS
 
 
 @dataclass(frozen=True)
@@ -67,39 +84,36 @@ class BasaltClient:
         *,
         api_key: str | None = None,
         timeout_s: float = 5.0,
-        grow_timeout_s: float = 30.0,
+        grow_timeout_s: float = 35.0,
         clock: Callable[[], float] = time.monotonic,
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
+        self.before_post: Callable[[], bool] | None = None
         self._url_lock = threading.Lock()
-        self._base_url = base_url.rstrip("/")
+        self._base_url = validate_base_url(base_url)
         self._url_adopted = False
         self.api_key = api_key if api_key else None
         self.timeout_s = timeout_s
         self.grow_timeout_s = grow_timeout_s
         self._clock = clock
         # Bypass system/environment HTTP proxies so local loopback calls stay local.
-        self._opener = opener if opener is not None else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = opener if opener is not None else urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirectHandler()
+        )
 
     @property
     def base_url(self) -> str:
         with self._url_lock:
             return self._base_url
 
-    @base_url.setter
-    def base_url(self, value: str) -> None:
-        with self._url_lock:
-            self._base_url = value.rstrip("/")
-
     def adopt_base_url_once(self, new_url: str) -> bool:
         """Thread-safely adopt a discovered loopback base URL at most once."""
-        cleaned = new_url.rstrip("/")
-        if not is_loopback_url(cleaned):
+        if not is_loopback_url(new_url):
             return False
         with self._url_lock:
             if self._url_adopted:
                 return False
-            self._base_url = cleaned
+            self._base_url = validate_base_url(new_url)
             self._url_adopted = True
             return True
 
@@ -139,14 +153,19 @@ class BasaltClient:
         )
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         try:
+            if method == "POST" and self.before_post is not None and not self.before_post():
+                return HttpResponse(0, None, "", "post_cancelled", started_at, 0.0)
             with self._opener.open(req, timeout=eff_timeout) as resp:
                 code = int(getattr(resp, "status", resp.getcode()))
-                raw = resp.read(_MAX_RESPONSE_BYTES)
+                raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+                length = resp.headers.get("Content-Length")
+                if length is not None and int(length) != len(raw):
+                    raise http.client.IncompleteRead(raw)
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
             try:
-                raw = exc.read(_MAX_RESPONSE_BYTES) if exc.fp is not None else b""
-            except OSError:
+                raw = exc.read(_MAX_RESPONSE_BYTES + 1) if exc.fp is not None else b""
+            except (OSError, http.client.HTTPException):
                 raw = b""
             finally:
                 try:
@@ -163,20 +182,25 @@ class BasaltClient:
                 return HttpResponse(0, None, "", "timeout", started_at, elapsed_ms)
             if isinstance(reason, BaseException) and _is_connect_refused(reason):
                 return HttpResponse(0, None, "", "connect_refused", started_at, elapsed_ms)
-            return HttpResponse(0, None, "", f"connection_error:{reason}", started_at, elapsed_ms)
-        except OSError as exc:
+            return HttpResponse(0, None, "", f"connection_error:{type(reason).__name__}", started_at, elapsed_ms)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             elapsed_ms = (self._clock() - started_at) * 1000.0
             if _is_connect_refused(exc):
                 return HttpResponse(0, None, "", "connect_refused", started_at, elapsed_ms)
-            return HttpResponse(0, None, "", f"connection_error:{exc}", started_at, elapsed_ms)
+            return HttpResponse(0, None, "", f"connection_error:{type(exc).__name__}", started_at, elapsed_ms)
 
         elapsed_ms = (self._clock() - started_at) * 1000.0
-        raw_text = raw.decode("utf-8", errors="replace")
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            return HttpResponse(code, None, "", "oversize", started_at, elapsed_ms)
+        try:
+            raw_text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return HttpResponse(code, None, "", "invalid_utf8", started_at, elapsed_ms)
         if not raw_text.strip():
             return HttpResponse(code, None, raw_text, "empty_body", started_at, elapsed_ms)
         try:
             parsed = json.loads(raw_text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return HttpResponse(code, None, raw_text, "invalid_json", started_at, elapsed_ms)
         if not isinstance(parsed, dict):
             return HttpResponse(code, None, raw_text, "non_object_json", started_at, elapsed_ms)

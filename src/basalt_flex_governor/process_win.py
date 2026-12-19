@@ -16,7 +16,7 @@ from basalt_flex_governor.sensors import HostSample
 
 EXIT_CODE_RAM_GROW_FAULT = 86
 RAM_GROW_FAULT_RE = re.compile(r"RAM_GROW_FAULT\s+stage=([^\s]+)\s+code=(-?\d+)")
-ENGINE_LOG_LINE_RE = re.compile(r"\[server\]\s+engine log:\s+(.+?)\s*$")
+ENGINE_LOG_LINE_RE = re.compile(r"^\[server\]\s+engine log:\s+(.+?)\s*$")
 ENGINE_EXITED_86_RE = re.compile(r"the engine exited \(code 86\)")
 
 # Win32 constants
@@ -296,46 +296,49 @@ class ManagedProcess:
         on_stdout_line: Callable[[str], None] | None = None,
         on_stderr_line: Callable[[str], None] | None = None,
         forward_output: bool = True,
+        secret: str | None = None,
+        ready: threading.Event | None = None,
     ) -> None:
         if not cmd:
             raise ValueError("child command must not be empty")
-        self.cmd = list(cmd)
+        self._secret = secret
+        self.ready = ready if ready is not None else threading.Event()
         self._on_stdout_line = on_stdout_line
         self._on_stderr_line = on_stderr_line
         self._forward_output = forward_output
         self._lock = threading.Lock()
         self._fault_info: RamGrowFaultInfo | None = None
         self._engine_exited_86: bool = False
+        self._log_fault: RamGrowFaultInfo | None = None
         self._engine_log_path: str | None = None
-        self._engine_log_start: int = 0
+        self._engine_log_start = 0
+        self._log_identity: tuple[int, int] | None = None
+        self._log_unknown = False
         self._job: WindowsJobObject | None = None
         self._threads: list[threading.Thread] = []
 
         if sys.platform == "win32":
             self._job = WindowsJobObject()
 
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         try:
-            self.proc = subprocess.Popen(
-                self.cmd,
-                cwd=cwd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creationflags,
-            )
             if self._job is not None:
-                self._job.assign_process_handle(int(self.proc._handle))
-        except Exception:
+                from basalt_flex_governor.win_native import SuspendedChild
+                self.proc = SuspendedChild(list(cmd), cwd, env, self._job.assign_process_handle)
+            else:
+                self.proc = subprocess.Popen(
+                    cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+            self._start_readers()
+        except BaseException:
             if self._job is not None:
                 self._job.close()
+            if hasattr(self, "proc"):
+                self.terminate_tree()
+                for stream in (self.proc.stdout, self.proc.stderr):
+                    if stream:
+                        stream.close()
             raise
-
-        self._start_readers()
 
     def _record_line_signals(self, line: str) -> None:
         parsed_fault = parse_ram_grow_fault(line)
@@ -351,16 +354,21 @@ class ManagedProcess:
 
         if log_path is not None:
             with self._lock:
-                already_same = self._engine_log_path == log_path
-            if not already_same:
+                if self._engine_log_path == log_path:
+                    return
+                self._engine_log_path = log_path
+                self._engine_log_start = 0
+                self._log_identity = None
+                self._log_unknown = False
                 try:
-                    start_offset = os.path.getsize(log_path)
+                    stat = os.stat(log_path)
+                except FileNotFoundError:
+                    pass
                 except OSError:
-                    start_offset = 0
-                with self._lock:
-                    if self._engine_log_path != log_path:
-                        self._engine_log_path = log_path
-                        self._engine_log_start = start_offset
+                    self._log_unknown = True
+                else:
+                    self._engine_log_start = stat.st_size
+                    self._log_identity = (stat.st_dev, stat.st_ino)
 
     def _start_readers(self) -> None:
         def _pump(stream: Any, is_stderr: bool) -> None:
@@ -369,18 +377,18 @@ class ManagedProcess:
             try:
                 for line in stream:
                     self._record_line_signals(line)
-                    if self._forward_output:
-                        target = sys.stderr if is_stderr else sys.stdout
-                        try:
-                            target.write(line)
-                            target.flush()
-                        except OSError:
-                            pass
                     cb = self._on_stderr_line if is_stderr else self._on_stdout_line
                     if cb is not None:
                         try:
                             cb(line)
                         except Exception:
+                            pass
+                    if self._forward_output:
+                        target = sys.stderr if is_stderr else sys.stdout
+                        try:
+                            target.write(line.replace(self._secret, "***") if self._secret else line)
+                            target.flush()
+                        except (OSError, ValueError):
                             pass
             finally:
                 try:
@@ -417,21 +425,51 @@ class ManagedProcess:
 
     def check_engine_log_fault(self) -> RamGrowFaultInfo | None:
         """Check the tracked engine.log after its captured start offset for RAM_GROW_FAULT."""
-        path, start_offset = self.engine_log_info
-        if not path:
-            return None
-        found = inspect_engine_log_for_fault(path, start_offset=start_offset)
-        if found is not None:
-            with self._lock:
-                self._fault_info = found
-        return found
+        with self._lock:
+            if self._log_fault or not self._engine_log_path:
+                return self._log_fault
+            path = self._engine_log_path
+            try:
+                with open(path, "rb") as fp:
+                    stat = os.fstat(fp.fileno())
+                    identity = (stat.st_dev, stat.st_ino)
+                    offset = self._engine_log_start
+                    if self._log_unknown:
+                        offset = stat.st_size  # establish a safe baseline after a failed stat
+                        self._log_unknown = False
+                    elif self._log_identity != identity or stat.st_size < offset:
+                        if self._log_identity is not None and self._log_identity != identity:
+                            # Only inspect .1 if it is exactly our previous file.
+                            try:
+                                with open(path + ".1", "rb") as old:
+                                    prior = os.fstat(old.fileno())
+                                    if (prior.st_dev, prior.st_ino) == self._log_identity:
+                                        self._scan_tail(old, offset, prior.st_size)
+                            except OSError:
+                                pass
+                        offset = 0
+                    self._log_identity = identity
+                    self._engine_log_start = offset
+                    self._scan_tail(fp, offset, stat.st_size)
+            except OSError:
+                pass
+            return self._log_fault
+
+    def _scan_tail(self, stream: Any, offset: int, size: int) -> None:
+        if size <= offset:
+            return
+        stream.seek(max(offset, size - 8192))
+        for line in stream.read(size - stream.tell()).decode("utf-8", "replace").splitlines():
+            fault = parse_ram_grow_fault(line)
+            if fault:
+                self._log_fault = self._fault_info = fault
 
     def detect_output_fault(self) -> tuple[bool, RamGrowFaultInfo | None]:
-        """Return (detected, fault_info) if child output reported RAM_GROW_FAULT or code 86."""
+        """A forwarded line supplies context. Only a server exit report confirms the code."""
         with self._lock:
             fault = self._fault_info
             exited_86 = self._engine_exited_86
-        if not (fault is not None or exited_86):
+        if not exited_86:
             return False, None
         if fault is None:
             fault = self.check_engine_log_fault()
@@ -452,7 +490,7 @@ class ManagedProcess:
             t.join(timeout=rem)
 
     def terminate_tree(self, grace_s: float = 3.0) -> int | None:
-        """Gracefully terminate child, then close the Job Object to kill the entire tree."""
+        """Terminate child, then close the Job Object to kill the entire tree."""
         if self.proc.poll() is None:
             try:
                 self.proc.terminate()
@@ -479,6 +517,8 @@ class ManagedProcess:
     def close(self) -> None:
         if self._job is not None:
             self._job.close()
+        if self.proc.poll() is None:
+            self.proc.wait(timeout=2.0)
         self._join_readers(timeout=1.0)
 
 
@@ -486,9 +526,10 @@ class PidWatcher:
     """Read-only PID exit monitor for `attach` mode (never terminates the watched process)."""
 
     def __init__(self, pid: int) -> None:
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid <= 0xffffffff:
             raise ValueError(f"pid must be a positive integer, got {pid!r}")
         self.pid = pid
+        self._lock = threading.Lock()
         self._k32 = _get_kernel32()
         handle = self._k32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
         if not handle:
@@ -497,26 +538,28 @@ class PidWatcher:
         self._handle: int | None = int(handle)
 
     def is_alive(self) -> bool:
-        if self._handle is None:
-            return False
-        res = self._k32.WaitForSingleObject(ctypes.c_void_p(self._handle), 0)
-        return res == _WAIT_TIMEOUT
+        with self._lock:
+            return self._handle is not None and self._k32.WaitForSingleObject(
+                ctypes.c_void_p(self._handle), 0
+            ) == _WAIT_TIMEOUT
 
     def exit_code(self) -> int | None:
-        if self._handle is None:
-            return None
-        code = ctypes.c_uint32(0)
-        ok = self._k32.GetExitCodeProcess(ctypes.c_void_p(self._handle), ctypes.byref(code))
-        if not ok:
-            return None
-        val = int(code.value)
-        return None if val == _STILL_ACTIVE else val
+        with self._lock:
+            if self._handle is None:
+                return None
+            code = ctypes.c_uint32(0)
+            ok = self._k32.GetExitCodeProcess(ctypes.c_void_p(self._handle), ctypes.byref(code))
+            if not ok:
+                return None
+            val = int(code.value)
+            return None if val == _STILL_ACTIVE else val
 
     def close(self) -> None:
-        if self._handle is not None:
-            h = self._handle
-            self._handle = None
-            self._k32.CloseHandle(ctypes.c_void_p(h))
+        with self._lock:
+            if self._handle is not None:
+                h = self._handle
+                self._handle = None
+                self._k32.CloseHandle(ctypes.c_void_p(h))
 
     def __enter__(self) -> PidWatcher:
         return self
